@@ -14,13 +14,18 @@ import {
   runSmartLegalSearchWithUserKey,
   validateUserGeminiKey,
 } from '../../src/services/geminiSmartSearchService.js';
+import {
+  analyzeUploadedDocumentForLaws,
+  generateStructuredLegalReport,
+  locatePdfHighlightInScannedPage,
+} from '../../src/services/geminiReportAnalyzerService.js';
 import { getGeminiPoolStatus } from '../../src/services/geminiKeyPool.js';
 import {
   getUserSavedGeminiKeySecret,
   verifyFirebaseTokenAndResolveRole,
 } from '../../src/services/tursoGitHubStore.js';
 
-async function readJsonBodySafe(req: any, maxBytes = 10 * 1024 * 1024): Promise<Record<string, any>> {
+async function readJsonBodySafe(req: any, maxBytes = 18 * 1024 * 1024): Promise<Record<string, any>> {
   if (req?.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) {
     return req.body as Record<string, any>;
   }
@@ -43,7 +48,8 @@ async function readJsonBodySafe(req: any, maxBytes = 10 * 1024 * 1024): Promise<
 
 async function resolveUserGeminiCredentials(
   req: any,
-  body: Record<string, any> = {}
+  body: Record<string, any> = {},
+  _allowPublicServerPool = false
 ): Promise<{
   userApiKey?: string;
   preferredModel?: string;
@@ -85,25 +91,24 @@ async function resolveUserGeminiCredentials(
           allowServerKey: isPrivileged,
         };
       }
-      if (!isPrivileged) {
-        throw new GeminiServiceError(
-          403,
-          'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। Google Sign-In बाट प्रयोगकर्ताको व्यक्तिगत Gemini API Key स्वतः प्राप्त गर्न नसकिने भएकाले AI जवाफ केवल अधिकृत (Owner/Admin) खाताबाट मात्र उपलब्ध छ।'
-        );
+      if (isPrivileged) {
+        return {
+          preferredModel: bodyModel,
+          preferredVertexai: bodyVertex,
+          allowServerKey: true,
+        };
       }
-      return {
-        preferredModel: bodyModel,
-        preferredVertexai: bodyVertex,
-        allowServerKey: true,
-      };
+      throw new GeminiServiceError(
+        403,
+        'Owner को सर्भर Gemini Key सामान्य प्रयोगकर्ताका लागि प्रयोग हुँदैन। कृपया बाह्य इन्टरनेट वा Gemini AI को लागि आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस्।'
+      );
     }
   }
 
-  return {
-    preferredModel: bodyModel,
-    preferredVertexai: bodyVertex,
-    allowServerKey: false,
-  };
+  throw new GeminiServiceError(
+    403,
+    'Owner को सर्भर Gemini Key सार्वजनिक रूपमा प्रयोग हुँदैन। कृपया आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस् (वा Gemini Key बिना नै स्थानीय खोज र आवाज निर्देशन चलाउनुहोस्)।'
+  );
 }
 
 function sendGeminiErrorJson(res: any, err: any, fallbackMessage: string) {
@@ -147,20 +152,7 @@ export default async function handler(req: any, res: any) {
     }
 
     if (action === 'tts') {
-      let ttsCreds = {
-        userApiKey: body?.userApiKey ? String(body.userApiKey).trim() : undefined,
-        preferredModel: body?.preferredModel ? String(body.preferredModel) : undefined,
-        preferredVertexai:
-          typeof body?.preferredVertexai === 'boolean' ? body.preferredVertexai : undefined,
-        allowServerKey: true,
-      };
-      try {
-        const resolved = await resolveUserGeminiCredentials(req, body);
-        ttsCreds = { ...ttsCreds, ...resolved, allowServerKey: true };
-      } catch {
-        // Fall back to server key for public TTS narration
-      }
-
+      const ttsCreds = await resolveUserGeminiCredentials(req, body, false);
       const { text, style, language, ttsModel } = body;
       const safeVoice = 'Sadaltager' as const;
       const safeStyle = 'nepali_documentary' as const;
@@ -176,12 +168,12 @@ export default async function handler(req: any, res: any) {
         ttsModel: safeTtsModel,
         userApiKey: ttsCreds.userApiKey,
         preferredVertexai: ttsCreds.preferredVertexai,
-        allowServerKey: true,
+        allowServerKey: ttsCreds.allowServerKey,
       });
       return res.status(200).json({ success: true, audioBase64 });
     }
 
-    const creds = await resolveUserGeminiCredentials(req, body);
+    const creds = await resolveUserGeminiCredentials(req, body, false);
 
     if (action === 'transcribe') {
       const result = await transcribeAudioWithGemini(
@@ -196,26 +188,6 @@ export default async function handler(req: any, res: any) {
         creds.allowServerKey
       );
       return res.status(200).json({ success: true, text: result.transcript, language: result.language });
-    }
-
-    if (action === 'tts') {
-      const safeVoice = 'Sadaltager' as const;
-      const safeStyle = 'nepali_documentary' as const;
-      const safeTtsModel =
-        body.ttsModel === 'gemini-3.8-flash-tts' || body.ttsModel === 'gemini-3.8-flash-lite-tts'
-          ? body.ttsModel
-          : undefined;
-      const audioBase64 = await generateSpeechTtsWithGemini(String(body.text || '').slice(0, 3200), {
-        language: body.language === 'ne' || body.language === 'en' ? body.language : undefined,
-        voiceName: safeVoice,
-        voiceStyle: safeStyle,
-        style: body.style ? String(body.style) : undefined,
-        ttsModel: safeTtsModel,
-        userApiKey: creds.userApiKey,
-        preferredVertexai: creds.preferredVertexai,
-        allowServerKey: true,
-      });
-      return res.status(200).json({ success: true, audioBase64 });
     }
 
     if (action === 'voice-command') {
@@ -306,6 +278,53 @@ export default async function handler(req: any, res: any) {
         }
       );
       return res.status(200).json({ success: true, results });
+    }
+
+    if (action === 'analyze-document') {
+      const result = await analyzeUploadedDocumentForLaws({
+        fileName: String(body.fileName || 'document'),
+        mimeType: String(body.mimeType || 'text/plain'),
+        fileBase64: body.fileBase64 ? String(body.fileBase64) : undefined,
+        pastedText: body.pastedText ? String(body.pastedText) : undefined,
+        question: body.question ? String(body.question) : undefined,
+        candidates: Array.isArray(body.candidates) ? body.candidates : [],
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, result });
+    }
+
+    if (action === 'generate-report') {
+      const report = await generateStructuredLegalReport({
+        topic: String(body.topic || ''),
+        templateType: body.templateType,
+        factsOrNotes: body.factsOrNotes ? String(body.factsOrNotes) : undefined,
+        officeOrAuthority: body.officeOrAuthority ? String(body.officeOrAuthority) : undefined,
+        useGoogleSearch: Boolean(body.useGoogleSearch),
+        candidates: Array.isArray(body.candidates) ? body.candidates : [],
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, report });
+    }
+
+    if (action === 'locate-highlight') {
+      const result = await locatePdfHighlightInScannedPage({
+        imageBase64: String(body.imageBase64 || ''),
+        mimeType: body.mimeType ? String(body.mimeType) : 'image/jpeg',
+        highlightText: String(body.highlightText || ''),
+        pdfName: body.pdfName ? String(body.pdfName) : undefined,
+        pageNumber: body.pageNumber ? Number(body.pageNumber) : undefined,
+        userApiKey: creds.userApiKey,
+        preferredModel: creds.preferredModel,
+        preferredVertexai: creds.preferredVertexai,
+        allowServerKey: creds.allowServerKey,
+      });
+      return res.status(200).json({ success: true, ...result });
     }
 
     if (action === 'folder11-research') {

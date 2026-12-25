@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   ShieldCheck,
   Layers,
@@ -24,16 +24,25 @@ import {
   Copy,
   Check,
   Download,
+  Book,
+  Volume2,
+  Square,
+  Activity,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import type {
   ApprovedRepoDocumentEntry,
+  BatchProgressState,
   DocumentSummary,
   ExternalAiModalTarget,
   GitHubRepoPdfDiffItem,
+  LegalRow,
   OfficialSourcesMonitorResponse,
   PdfSubmissionRecord,
   PdfSubmissionType,
+  SabdakoshEntry,
+  StoredDafaSummaryRecord,
+  StoredPdfSummaryRecord,
 } from '../types';
 import { FontSizeScope } from '../context/FontSizeContext';
 import { FontSizeControls } from './FontSizeControls';
@@ -48,9 +57,22 @@ import {
   migrateAdminsViaServer,
   migrateSummariesAndMetadataToTurso,
   triggerDailyBackupViaServer,
+  saveSabdakoshEntriesViaServer,
+  deleteSabdakoshEntryViaServer,
+  syncSabdakoshGitHubViaServer,
+  extractSabdakoshPdfPagesViaServer,
   type AdminDirectoryEntry,
   type TursoPdfMetadataRecord,
 } from '../services/tursoSummaryStore';
+import {
+  searchSabdakosh,
+  speakSabdakoshEntry,
+  stopSabdakoshSpeech,
+} from '../utils/sabdakoshSearch';
+import {
+  parseSabdakoshInput,
+  formatSabdakoshEntriesAsText,
+} from '../utils/sabdakoshTextParser';
 import {
   fetchLegacyFirestoreDataForMigration,
   type LegacyFirestoreMigrationBundle,
@@ -61,8 +83,11 @@ import {
   normalizeBsIssueDate,
 } from '../utils/pdfUploadValidation';
 import { filterUnsyncedGithubDiffs } from '../utils/githubSyncStorage';
+import { AdminSyncParityCard } from './AdminSyncParityCard';
+import { SearchQualityLabPanel } from './SearchQualityLabPanel';
+import { loadQaLogs, QA_UPDATED_EVENT } from '../utils/searchQualityEngine';
 
-export type AdminSubWindow = 'master-store' | 'new-version' | 'new-pdf';
+export type AdminSubWindow = 'master-store' | 'new-version' | 'new-pdf' | 'search-qa';
 
 interface FolderOption {
   id: string;
@@ -130,6 +155,13 @@ interface AdminFolderViewProps {
   onRefreshSummaryStore?: (force?: boolean) => Promise<void>;
   onScanUpdafaInventory?: (opts?: { includeOcrWithAi?: boolean; targetPdfPath?: string }) => Promise<any>;
   scanningUpdafaInventory?: boolean;
+  batchProgress?: BatchProgressState | null;
+  onCancelBatchOperation?: () => void;
+  sabdakoshEntries?: SabdakoshEntry[];
+  onRefreshSabdakosh?: (force?: boolean) => Promise<any>;
+  allRows?: LegalRow[];
+  cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
+  cachedPdfSummaries?: StoredPdfSummaryRecord[];
 }
 
 export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
@@ -159,7 +191,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   onMarkOfficialSeen,
   onGoToUploadTab,
   githubDiffs,
-  githubRepoInfo = { repo: 'sushilpandeysp2026-git/Dafa', branch: 'main' },
+  githubRepoInfo = { repo: 'sushilpandeysp2026-git/dafa', branch: 'main' },
   githubScanError = '',
   githubScanWarning = '',
   githubHasToken = false,
@@ -187,13 +219,34 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   onRefreshSummaryStore,
   onScanUpdafaInventory,
   scanningUpdafaInventory = false,
+  batchProgress = null,
+  onCancelBatchOperation,
+  sabdakoshEntries = [],
+  onRefreshSabdakosh,
+  allRows = [],
+  cachedDafaMap,
+  cachedPdfSummaries = [],
 }) => {
-  const [internalSubWindow, setInternalSubWindow] = useState<AdminSubWindow>('new-version');
+  const [internalSubWindow, setInternalSubWindow] = useState<AdminSubWindow>('master-store');
+  const [masterSection, setMasterSection] = useState<'overview' | 'sabdakosh' | 'admins-backup'>('overview');
+  const [repoDocSearch, setRepoDocSearch] = useState<string>('');
   const subWindow = activeSubWindow || internalSubWindow;
   const setSubWindow = (next: AdminSubWindow) => {
     setInternalSubWindow(next);
     onSubWindowChange?.(next);
   };
+  const [qaIssuesBadgeCount, setQaIssuesBadgeCount] = useState<number>(() =>
+    loadQaLogs().filter(l => l.status === 'weak' || l.status === 'failed' || l.userRating === 'bad').length
+  );
+  useEffect(() => {
+    const syncQaCount = () => {
+      setQaIssuesBadgeCount(
+        loadQaLogs().filter(l => l.status === 'weak' || l.status === 'failed' || l.userRating === 'bad').length
+      );
+    };
+    window.addEventListener(QA_UPDATED_EVENT, syncQaCount);
+    return () => window.removeEventListener(QA_UPDATED_EVENT, syncQaCount);
+  }, []);
   const [processingId, setProcessingId] = useState<string>('');
   const [statusMessage, setStatusMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
@@ -223,9 +276,161 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   const [migratingLegacy, setMigratingLegacy] = useState<boolean>(false);
   const [runningDailyBackup, setRunningDailyBackup] = useState<boolean>(false);
   const [legacyProgress, setLegacyProgress] = useState<string>('');
+  const [legacyProgressDetail, setLegacyProgressDetail] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  const legacyAbortRef = useRef<AbortController | null>(null);
   const [legacyStatus, setLegacyStatus] = useState<{ type: 'ok' | 'err'; text: string } | null>(
     null
   );
+
+  // Sabdakosh External AI & Turso Management States
+  const [sabdakoshPdfPath, setSabdakoshPdfPath] = useState<string>(
+    '१०. कानुनी संगालो/१०.३. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf'
+  );
+  const [sabdakoshStartPage, setSabdakoshStartPage] = useState<number>(14);
+  const [sabdakoshEndPage, setSabdakoshEndPage] = useState<number>(25);
+  const [sabdakoshPromptFormat, setSabdakoshPromptFormat] = useState<'text' | 'json'>('text');
+  const [sabdakoshExtracting, setSabdakoshExtracting] = useState<boolean>(false);
+  const [sabdakoshExtractedPrompt, setSabdakoshExtractedPrompt] = useState<string>('');
+  const [sabdakoshCopiedPrompt, setSabdakoshCopiedPrompt] = useState<boolean>(false);
+  const [sabdakoshJsonInput, setSabdakoshJsonInput] = useState<string>('');
+  const [sabdakoshSaving, setSabdakoshSaving] = useState<boolean>(false);
+  const [sabdakoshSyncingGithub, setSabdakoshSyncingGithub] = useState<boolean>(false);
+  const [sabdakoshFeedback, setSabdakoshFeedback] = useState<string>('');
+  const [sabdakoshSearchFilter, setSabdakoshSearchFilter] = useState<string>('');
+  const [sabdakoshDisplayLimit, setSabdakoshDisplayLimit] = useState<number>(60);
+  const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
+  const [deletingSabdakoshId, setDeletingSabdakoshId] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      stopSabdakoshSpeech();
+    };
+  }, []);
+
+  const parsedSabdakoshPreview = useMemo(
+    () => parseSabdakoshInput(sabdakoshJsonInput),
+    [sabdakoshJsonInput]
+  );
+
+  const handleExtractSabdakoshPrompt = async () => {
+    if (sabdakoshExtracting) return;
+    setSabdakoshExtracting(true);
+    setSabdakoshFeedback('PDF पृष्ठहरूबाट पाठ संकलन गरी बाह्य AI प्रम्प्ट तयार गरिँदैछ...');
+    try {
+      const res = await extractSabdakoshPdfPagesViaServer({
+        pdfPath: sabdakoshPdfPath,
+        startPage: Number(sabdakoshStartPage) || 14,
+        endPage: Number(sabdakoshEndPage) || 25,
+        outputFormat: sabdakoshPromptFormat,
+      });
+      setSabdakoshExtractedPrompt(res.promptTemplate);
+      await navigator.clipboard?.writeText(res.promptTemplate);
+      setSabdakoshCopiedPrompt(true);
+      setTimeout(() => setSabdakoshCopiedPrompt(false), 4000);
+      setSabdakoshFeedback(
+        sabdakoshPromptFormat === 'text'
+          ? `पृष्ठ ${toDevaDigits(sabdakoshStartPage)} देखि ${toDevaDigits(sabdakoshEndPage)} सम्मको Text-to-Text प्रम्प्ट क्लिपबोर्डमा कपी भयो ✅ बाह्य AI मा टाँसेर आएको सादा Text उत्तर सिधै तल पेस्ट गर्नुहोस्।`
+          : `पृष्ठ ${toDevaDigits(sabdakoshStartPage)} देखि ${toDevaDigits(sabdakoshEndPage)} सम्मको JSON प्रम्प्ट क्लिपबोर्डमा कपी भयो ✅ बाह्य AI मा टाँसेर आएको JSON तल पेस्ट गर्नुहोस्।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`प्रम्प्ट निकाल्न असफल: ${err?.message || 'अज्ञात त्रुटि'}`);
+    } finally {
+      setSabdakoshExtracting(false);
+    }
+  };
+
+  const handleConvertSabdakoshPreview = (target: 'json' | 'text') => {
+    if (parsedSabdakoshPreview.entries.length === 0) {
+      setSabdakoshFeedback('रूपान्तरण गर्न पहिले मान्य Text वा JSON पेस्ट गर्नुहोस्।');
+      return;
+    }
+    if (target === 'json') {
+      setSabdakoshJsonInput(JSON.stringify(parsedSabdakoshPreview.entries, null, 2));
+      setSabdakoshFeedback(
+        `${toDevaDigits(parsedSabdakoshPreview.entries.length)} प्रविष्टि Text बाट JSON मा रूपान्तरण गरियो।`
+      );
+    } else {
+      setSabdakoshJsonInput(formatSabdakoshEntriesAsText(parsedSabdakoshPreview.entries));
+      setSabdakoshFeedback(
+        `${toDevaDigits(parsedSabdakoshPreview.entries.length)} प्रविष्टि सादा Text ढाँचामा रूपान्तरण गरियो।`
+      );
+    }
+  };
+
+  const handleSaveSabdakoshJson = async () => {
+    if (sabdakoshSaving) return;
+    const raw = sabdakoshJsonInput.trim();
+    if (!raw) {
+      setSabdakoshFeedback('कृपया बाह्य AI बाट आएको सादा Text वा JSON पेस्ट गर्नुहोस्।');
+      return;
+    }
+    setSabdakoshSaving(true);
+    setSabdakoshFeedback('Turso मा शब्दहरू सेभ हुँदैछ र GitHub सिंक गरिँदैछ...');
+    try {
+      const parsed = parseSabdakoshInput(raw);
+      const list = parsed.entries;
+      if (list.length === 0) {
+        throw new Error(
+          'मान्य शब्दकोश ढाँचा फेला परेन। कृपया "शब्द: ... / अर्थ: ..." Text ढाँचा वा JSON पेस्ट गर्नुहोस्।'
+        );
+      }
+      const res = await saveSabdakoshEntriesViaServer({
+        entries: list,
+      });
+      setSabdakoshFeedback(
+        `सफलतापूर्वक Turso मा ${toDevaDigits(res.savedCount)} शब्दहरू (${parsed.format === 'text' ? 'Text-to-Text' : 'JSON'}) सेभ गरियो र GitHub सिंक भयो! कुल शब्द: ${toDevaDigits(res.totalEntries)}`
+      );
+      setSabdakoshJsonInput('');
+      await onRefreshSabdakosh?.(true);
+    } catch (err: any) {
+      setSabdakoshFeedback(`सेभ गर्न असफल: ${err?.message || 'अवैध ढाँचा'}`);
+    } finally {
+      setSabdakoshSaving(false);
+    }
+  };
+
+  const handleSyncSabdakoshGitHub = async () => {
+    if (sabdakoshSyncingGithub) return;
+    setSabdakoshSyncingGithub(true);
+    setSabdakoshFeedback('GitHub सँग शब्दकोश सिंक गरिँदैछ...');
+    try {
+      const res = await syncSabdakoshGitHubViaServer();
+      setSabdakoshFeedback(
+        `GitHub सिंक सफल ✅ ${toDevaDigits(res.totalEntries)} शब्दहरू data/sabdakosh.json मा commit भयो।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`GitHub सिंक त्रुटि: ${err?.message || 'असफल भयो'}`);
+    } finally {
+      setSabdakoshSyncingGithub(false);
+    }
+  };
+
+  const [confirmDeleteSabdakoshId, setConfirmDeleteSabdakoshId] = useState<string | null>(null);
+
+  const handleDeleteSabdakoshWord = async (id: string, word: string) => {
+    if (deletingSabdakoshId) return;
+    setDeletingSabdakoshId(id);
+    setConfirmDeleteSabdakoshId(null);
+    try {
+      await deleteSabdakoshEntryViaServer(id);
+      setSabdakoshFeedback(`“${word}” शब्द Turso र GitHub बाट हटाइयो।`);
+      await onRefreshSabdakosh?.(true);
+    } catch (err: any) {
+      setSabdakoshFeedback(`हटाउन असफल: ${err?.message || 'त्रुटि'}`);
+    } finally {
+      setDeletingSabdakoshId(null);
+    }
+  };
+
+  const filteredSabdakoshEntries = useMemo(() => {
+    const q = sabdakoshSearchFilter.trim();
+    if (!q) return sabdakoshEntries;
+    return searchSabdakosh(sabdakoshEntries, q).map(r => r.entry);
+  }, [sabdakoshEntries, sabdakoshSearchFilter]);
 
   const loadAdmins = async () => {
     if (!isOwner) return;
@@ -339,13 +544,26 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleCancelLegacyMigrate = () => {
+    if (legacyAbortRef.current) {
+      legacyAbortRef.current.abort();
+    }
+    setLegacyProgress('प्रयोगकर्ताद्वारा रद्द गरिँदैछ...');
+  };
+
   const handleMigrateLegacyToTurso = async () => {
-    if (!isOwner) return;
+    if (!isOwner || migratingLegacy) return;
+    const controller = new AbortController();
+    legacyAbortRef.current = controller;
     setMigratingLegacy(true);
     setLegacyStatus(null);
     setLegacyProgress('Firestore र पोर्टल PDF डेटा संकलन गरिँदैछ...');
+    setLegacyProgressDetail({ current: 0, total: Math.max(1, documents.length), label: 'प्रारम्भ गरिँदै...' });
     try {
       const bundle = legacyBundle || (await fetchLegacyFirestoreDataForMigration());
+      if (controller.signal.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
       setLegacyBundle(bundle);
 
       // Merge full portal documents catalog with Firestore pdfMetadata so data/pdfs.json has every PDF
@@ -376,6 +594,9 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
       let adminCount = 0;
       let adminsGhSynced = false;
       if (bundle.admins.length > 0) {
+        if (controller.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
         setLegacyProgress(`Admin सूची (${toDevaDigits(bundle.admins.length)}) Turso मा सार्दै...`);
         const adminRes = await migrateAdminsViaServer(bundle.admins);
         adminCount = adminRes.importedCount;
@@ -387,7 +608,9 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
         pdfSummaries: bundle.pdfSummaries,
         dafaSummaries: bundle.dafaSummaries,
         pdfMetadata: mergedPdfMetadata,
+        signal: controller.signal,
         onProgress: setLegacyProgress,
+        onProgressDetail: setLegacyProgressDetail,
       });
 
       await loadAdmins();
@@ -406,13 +629,24 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
         }`,
       });
     } catch (err: any) {
-      setLegacyStatus({
-        type: 'err',
-        text: err?.message || 'Turso/GitHub सिंक असफल भयो।',
-      });
+      if (err?.name === 'AbortError' || err?.message === 'Aborted') {
+        setLegacyStatus({
+          type: 'err',
+          text: 'Turso/GitHub सिंक प्रयोगकर्ताद्वारा रद्द गरियो।',
+        });
+      } else {
+        setLegacyStatus({
+          type: 'err',
+          text: err?.message || 'Turso/GitHub सिंक असफल भयो।',
+        });
+      }
     } finally {
+      if (legacyAbortRef.current === controller) {
+        legacyAbortRef.current = null;
+      }
       setMigratingLegacy(false);
       setLegacyProgress('');
+      setLegacyProgressDetail(null);
     }
   };
 
@@ -444,6 +678,26 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
     () => filterUnsyncedGithubDiffs(githubDiffs, repoManagedDocs, documents),
     [githubDiffs, repoManagedDocs, documents]
   );
+
+  const filteredRepoManagedDocs = useMemo(() => {
+    const q = repoDocSearch.trim().toLowerCase();
+    if (!q) return repoManagedDocs;
+    return repoManagedDocs.filter(
+      doc =>
+        doc.filename.toLowerCase().includes(q) ||
+        (doc.folderName || '').toLowerCase().includes(q) ||
+        (doc.subfolderName || '').toLowerCase().includes(q)
+    );
+  }, [repoManagedDocs, repoDocSearch]);
+
+  const firstOcrNeededDoc = useMemo(() => {
+    return (
+      documents.find(d => {
+        const st = summaryCoverage.docStatusByPath.get(d.path);
+        return st?.updafaScanStatus === 'ocr-needed' || st?.updafaScanStatus === 'partial-ai';
+      }) || documents[0]
+    );
+  }, [documents, summaryCoverage.docStatusByPath]);
 
   // Editable review overrides per submissionId before approving
   const [editDrafts, setEditDrafts] = useState<
@@ -941,26 +1195,57 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
 
   return (
     <FontSizeScope windowId="admin-folder" className="space-y-4">
-      {/* Unique Admin Folder Header */}
+      {/* Unique Admin Folder Header with Live Smart Status Strip */}
       <div className="rounded-xl border border-amber-300 border-t-4 border-t-amber-600 bg-gradient-to-br from-slate-900 via-slate-900 to-amber-950 text-white p-5 sm:p-6 shadow-sm space-y-4">
-        <div className="flex items-start justify-between gap-3">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div className="space-y-1">
             <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[11px] font-bold">
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span>Owner / Admin विशेष फोल्डर विन्डो</span>
+              <span>Owner / Admin विशेष नियन्त्रण केन्द्र</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-extrabold tracking-tight">
               एडमिन व्यवस्थापन तथा स्वीकृति केन्द्र
             </h2>
             <p className="text-xs sm:text-sm text-slate-300 max-w-3xl">
-              यही छुट्टै एडमिन फोल्डर विन्डोभित्र मास्टर स्टोर, नयाँ संस्करण (संशोधन), र नयाँ थप PDF स्वीकृति तथा रिपो सेभ नियन्त्रण उपलब्ध छ।
+              पोर्टल सामान्यतया छिटो GitHub / CDN शार्डबाट चल्छ; Turso र Firestore सिंक केवल नयाँ PDF थप्दा, हटाउँदा वा म्यानुअल रिफ्रेस गर्दा मात्र प्रयोग हुन्छ।
             </p>
           </div>
           <FontSizeControls variant="dark" />
         </div>
 
-        {/* 3 Sub-Window Switchers Inside Admin Folder */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 pt-1 text-xs">
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2">
+            <div className="text-[10px] text-amber-200 font-semibold">पूर्ण सारांश PDF</div>
+            <div className="text-base font-extrabold text-white tabular-nums">
+              {toDevaDigits(summaryCoverage.totalCompleteDocs)} / {toDevaDigits(summaryCoverage.totalDocs)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2">
+            <div className="text-[10px] text-emerald-200 font-semibold">पूर्ण हरियो फोल्डर</div>
+            <div className="text-base font-extrabold text-emerald-300 tabular-nums">
+              {toDevaDigits(summaryCoverage.totalCompleteFolders)} / {toDevaDigits(summaryCoverage.totalFolders)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-white/10 border border-white/15 px-3 py-2">
+            <div className="text-[10px] text-sky-200 font-semibold">बाँकी समीक्षा / अपडेट</div>
+            <div className="text-base font-extrabold text-white tabular-nums">
+              {toDevaDigits(pendingNewVersions.length + pendingNewPdfs.length + visibleGithubDiffs.length)}
+            </div>
+          </div>
+          <div className="rounded-lg bg-emerald-500/15 border border-emerald-400/30 px-3 py-2">
+            <div className="text-[10px] text-emerald-200 font-semibold">सक्रिय डेटा मोड</div>
+            <div className="text-xs font-bold text-emerald-300 mt-1 flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>GitHub Static (छिटो)</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-amber-300/60 bg-slate-900 text-white p-3 shadow-sm">
+
+        {/* 4 Sub-Window Switchers Inside Admin Folder */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           <button
             type="button"
             onClick={() => setSubWindow('master-store')}
@@ -1042,6 +1327,35 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setSubWindow('search-qa')}
+            className={`p-3 rounded-xl border text-left transition-all cursor-pointer flex items-center justify-between gap-2 ${
+              subWindow === 'search-qa'
+                ? 'bg-sky-500 text-slate-950 border-sky-300 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-800 text-slate-100 border-slate-700'
+            }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Activity className="w-5 h-5 shrink-0" />
+              <div>
+                <div className="font-bold text-xs sm:text-sm">खोज गुणस्तर Lab</div>
+                <div
+                  className={`text-[11px] ${
+                    subWindow === 'search-qa' ? 'text-slate-900/85' : 'text-slate-400'
+                  }`}
+                >
+                  स्वचालित जाँच र स्व-सुधार
+                </div>
+              </div>
+            </div>
+            {qaIssuesBadgeCount > 0 && (
+              <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[11px] font-bold">
+                {toDevaDigits(qaIssuesBadgeCount)}
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -1095,6 +1409,51 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
             </button>
           </div>
 
+          {/* Smart Inner Section Tabs inside Master Store */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-amber-200/80 pb-3">
+            <button
+              type="button"
+              onClick={() => setMasterSection('overview')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                masterSection === 'overview'
+                  ? 'bg-slate-900 text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>सिंहावलोकन र सिंक</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMasterSection('sabdakosh')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                masterSection === 'sabdakosh'
+                  ? 'bg-amber-600 text-white'
+                  : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Book className="w-3.5 h-3.5" />
+              <span>शब्दकोश ({toDevaDigits(sabdakoshEntries.length)})</span>
+            </button>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => setMasterSection('admins-backup')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  masterSection === 'admins-backup'
+                    ? 'bg-indigo-700 text-white'
+                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Owner, एडमिन र ब्याकअप</span>
+              </button>
+            )}
+          </div>
+
+          {masterSection === 'overview' && (
+            <div className="space-y-4">
+              <AdminSyncParityCard />
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
             {(() => {
               const allPdfsComplete =
@@ -1264,21 +1623,18 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                     </span>
                   </button>
                 )}
-                {summaryCoverage.ocrNeededDocsCount > 0 && (
+                {summaryCoverage.ocrNeededDocsCount > 0 && firstOcrNeededDoc && (
                   <button
                     type="button"
                     onClick={() => {
-                      const firstDoc = documents[0];
-                      if (firstDoc) {
-                        onOpenExternalAiModal({
-                          pdfName: firstDoc.filename,
-                          pdfPath: firstDoc.path,
-                          folderId: firstDoc.folderId,
-                          folderName: firstDoc.folderName,
-                          subfolderName: firstDoc.subfolderName,
-                          sourceLabel: 'स्क्यान गरिएका छवि PDF',
-                        });
-                      }
+                      onOpenExternalAiModal({
+                        pdfName: firstOcrNeededDoc.filename,
+                        pdfPath: firstOcrNeededDoc.path,
+                        folderId: firstOcrNeededDoc.folderId,
+                        folderName: firstOcrNeededDoc.folderName,
+                        subfolderName: firstOcrNeededDoc.subfolderName,
+                        sourceLabel: 'स्क्यान गरिएका छवि PDF',
+                      });
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs cursor-pointer shrink-0"
                     title="स्क्यान गरिएका छवि PDF हरूका लागि बाह्य AI मोडल प्रम्प्ट खोली सारांश र उपदफा निकाल्नुहोस्"
@@ -1322,15 +1678,454 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                 )}
               </div>
             </div>
+            {batchProgress &&
+              batchProgress.active &&
+              (batchProgress.taskType === 'turso-sync' || batchProgress.taskType === 'updafa-scan') && (
+                <div className="rounded-lg bg-indigo-50/90 border border-indigo-200 p-3 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="font-bold text-indigo-950 flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                        <span className="truncate">{batchProgress.title}</span>
+                      </div>
+                      <div className="text-[11px] text-indigo-800 truncate">
+                        {batchProgress.itemLabel}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="font-bold text-indigo-900 tabular-nums">
+                        {toDevaDigits(batchProgress.current)} / {toDevaDigits(batchProgress.total)} (
+                        {toDevaDigits(
+                          Math.min(
+                            100,
+                            Math.round(
+                              (batchProgress.current / Math.max(1, batchProgress.total)) * 100
+                            )
+                          )
+                        )}
+                        %)
+                      </span>
+                      {onCancelBatchOperation && (
+                        <button
+                          type="button"
+                          onClick={onCancelBatchOperation}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] cursor-pointer whitespace-nowrap"
+                        >
+                          <XCircle className="w-3 h-3" />
+                          <span>रद्द गर्नुहोस्</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-indigo-100 overflow-hidden">
+                    <div
+                      className="h-full bg-indigo-600 transition-all duration-200"
+                      style={{
+                        width: `${Math.max(
+                          3,
+                          Math.min(
+                            100,
+                            Math.round(
+                              (batchProgress.current / Math.max(1, batchProgress.total)) * 100
+                            )
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
             {firestoreSyncStatus && (
               <div className="text-xs px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 font-medium">
                 {firestoreSyncStatus}
               </div>
             )}
           </div>
+          </div>
+          )}
+
+          {/* Turso & External AI Sabdakosh Dictionary Management */}
+          {masterSection === 'sabdakosh' && (
+          <div className="rounded-xl border border-amber-300/80 bg-white p-4 space-y-4 shadow-2xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-amber-100">
+              <div className="space-y-0.5">
+                <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <Book className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>शब्दकोश व्यवस्थापन (Turso LibSQL & बाह्य AI प्रम्प्ट)</span>
+                </h4>
+                <p className="text-[11px] text-slate-600">
+                  भूमि शब्दकोश PDF बाट पृष्ठहरू छानी बाह्य AI (Gemini / ChatGPT) का लागि प्रम्प्ट निकाल्नुहोस् र बाह्य AI ले दिएको JSON लाई Turso तथा GitHub (<span className="font-mono text-slate-800">data/sabdakosh.json</span>) मा एक क्लिकमा सुरक्षित गर्नुहोस्।
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 font-bold">
+                  {toDevaDigits(sabdakoshEntries.length)} शब्दहरू सुरक्षित
+                </span>
+                <button
+                  type="button"
+                  disabled={sabdakoshSyncingGithub}
+                  onClick={() => void handleSyncSabdakoshGitHub()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-xs cursor-pointer"
+                  title="सबै शब्दहरू GitHub data/sabdakosh.json मा commit गर्नुहोस्"
+                >
+                  <GitBranch className={`w-3.5 h-3.5 ${sabdakoshSyncingGithub ? 'animate-spin' : ''}`} />
+                  <span>{sabdakoshSyncingGithub ? 'सिंक हुँदैछ...' : 'GitHub सिंक'}</span>
+                </button>
+              </div>
+            </div>
+
+            {sabdakoshFeedback && (
+              <div className="text-xs px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 font-medium flex items-center justify-between gap-2">
+                <span>{sabdakoshFeedback}</span>
+                <button
+                  type="button"
+                  onClick={() => setSabdakoshFeedback('')}
+                  className="text-amber-800 hover:text-amber-950 cursor-pointer font-bold text-xs"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Step 1: Select PDF & Extract External AI Prompt */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-amber-600 text-white text-[11px] inline-flex items-center justify-center font-bold">
+                    १
+                  </span>
+                  <span>PDF बाट पृष्ठ छान्ने र बाह्य AI प्रम्प्ट (Text → Text वा JSON) कपी गर्ने:</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <div className="inline-flex rounded-md border border-slate-300 bg-white p-0.5 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshPromptFormat('text')}
+                      className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
+                        sabdakoshPromptFormat === 'text'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      सादा Text (Text→Text)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshPromptFormat('json')}
+                      className={`px-2 py-0.5 rounded cursor-pointer transition-colors ${
+                        sabdakoshPromptFormat === 'json'
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      JSON ढाँचा
+                    </button>
+                  </div>
+                  {sabdakoshCopiedPrompt && (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                      क्लिपबोर्डमा कपी भयो ✅
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                <div className="sm:col-span-6 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">स्रोत PDF:</label>
+                  <select
+                    value={sabdakoshPdfPath}
+                    onChange={e => setSabdakoshPdfPath(e.target.value)}
+                    className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium"
+                  >
+                    <option value="१०. कानुनी संगालो/१०.३. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf">
+                      १०.३. भूमि शब्दकोश (तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf (३०२ पृष्ठ)
+                    </option>
+                    <option value="१०. कानुनी संगालो/१०.४. नेपाली बृहत् शब्दकोश नेपाल प्रज्ञा प्रिष्ठानद्वारा/नेपाली बृहत् शब्दकोश(दसौँ संस्करण २०७५),२०४०.pdf">
+                      १०.४. नेपाली बृहत् शब्दकोश (दसौँ संस्करण २०७५),२०४०.pdf (१,३८० पृष्ठ)
+                    </option>
+                    {documents
+                      .filter(
+                        d =>
+                          d.path !==
+                            '१०. कानुनी संगालो/१०.३. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf' &&
+                          d.path !==
+                            '१०. कानुनी संगालो/१०.४. नेपाली बृहत् शब्दकोश नेपाल प्रज्ञा प्रिष्ठानद्वारा/नेपाली बृहत् शब्दकोश(दसौँ संस्करण २०७५),२०४०.pdf'
+                      )
+                      .map(d => (
+                        <option key={d.path} value={d.path}>
+                          {d.folderId} {d.filename}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">सुरु पृष्ठ:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1500}
+                    value={sabdakoshStartPage}
+                    onChange={e => setSabdakoshStartPage(Number(e.target.value))}
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium text-center"
+                  />
+                </div>
+
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="text-[11px] font-semibold text-slate-700">अन्तिम पृष्ठ:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1500}
+                    value={sabdakoshEndPage}
+                    onChange={e => setSabdakoshEndPage(Number(e.target.value))}
+                    className="w-full text-xs px-2 py-1.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-medium text-center"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <button
+                    type="button"
+                    disabled={sabdakoshExtracting}
+                    onClick={() => void handleExtractSabdakoshPrompt()}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold text-xs cursor-pointer transition-colors shadow-2xs"
+                  >
+                    <Copy className={`w-3.5 h-3.5 ${sabdakoshExtracting ? 'animate-spin' : ''}`} />
+                    <span>{sabdakoshExtracting ? 'बन्दैछ...' : 'प्रम्प्ट कपी'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 2: Paste External AI Text-to-Text or JSON & Save to Turso & GitHub */}
+            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-emerald-600 text-white text-[11px] inline-flex items-center justify-center font-bold">
+                    २
+                  </span>
+                  <span>बाह्य AI बाट आएको सादा Text वा JSON यहाँ पेस्ट गरी सेभ गर्नुहोस्:</span>
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {parsedSabdakoshPreview.entries.length > 0 && (
+                    <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
+                      {toDevaDigits(parsedSabdakoshPreview.entries.length)} शब्द पहिचान ({parsedSabdakoshPreview.format.toUpperCase()})
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={parsedSabdakoshPreview.entries.length === 0}
+                    onClick={() =>
+                      handleConvertSabdakoshPreview(
+                        parsedSabdakoshPreview.format === 'text' ? 'json' : 'text'
+                      )
+                    }
+                    className="text-[11px] font-semibold px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 text-slate-700 cursor-pointer"
+                    title="Text र JSON ढाँचाबीच रूपान्तरण गर्नुहोस्"
+                  >
+                    {parsedSabdakoshPreview.format === 'text' ? 'Text → JSON रूपान्तरण' : 'JSON → Text रूपान्तरण'}
+                  </button>
+                </div>
+              </div>
+
+              <textarea
+                rows={5}
+                value={sabdakoshJsonInput}
+                onChange={e => setSabdakoshJsonInput(e.target.value)}
+                placeholder='बाह्य AI बाट आएको सादा Text वा JSON दुवै यहाँ पेस्ट गर्न सक्नुहुन्छ, जस्तै (Text-to-Text):
+शब्द: अकर
+रोमन: akar
+अंग्रेजी: tax free, without tax
+पृष्ठ: 14
+सन्दर्भ: भूमि शब्दकोश २०७७
+अर्थ: सरकारी वा गैरसरकारी कर, पोत, शुल्क आदि नलाग्ने।
+---
+शब्द: कित्ता
+अर्थ: नापी नक्सामा सिमाना छुट्ट्याइएको जग्गाको एक खण्ड वा टुक्रा।'
+                className="w-full text-xs font-mono p-2.5 rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-emerald-500 text-slate-800"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">
+                  (सेभ गर्दा Turso Database, Local Cache र GitHub <span className="font-mono">data/sabdakosh.json</span> ३ वटैमा स्वतः सिंक हुनेछ)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!sabdakoshJsonInput.trim() || sabdakoshSaving}
+                    onClick={() => void handleSaveSabdakoshJson()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs cursor-pointer shadow-2xs transition-colors"
+                  >
+                    <Database className={`w-3.5 h-3.5 ${sabdakoshSaving ? 'animate-spin' : ''}`} />
+                    <span>{sabdakoshSaving ? 'Turso मा सेभ हुँदैछ...' : 'Turso मा सेभ & GitHub सिंक गर्नुहोस्'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Step 3: Browse Existing Dictionary Words, Test Audio & Remove */}
+            <div className="space-y-2 pt-2 border-t border-slate-200">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-800">
+                    मौजुदा शब्दहरू ({toDevaDigits(sabdakoshEntries.length)} कुल):
+                  </span>
+                  {sabdakoshSearchFilter && (
+                    <span className="text-[11px] text-slate-500">
+                      ({toDevaDigits(filteredSabdakoshEntries.length)} भेटिए)
+                    </span>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  value={sabdakoshSearchFilter}
+                  onChange={e => {
+                    setSabdakoshSearchFilter(e.target.value);
+                    setSabdakoshDisplayLimit(60);
+                  }}
+                  placeholder="शब्द खोज्नुहोस्..."
+                  className="text-xs px-2.5 py-1 rounded-md border border-slate-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full sm:w-60"
+                />
+              </div>
+
+              <div className="max-h-80 overflow-y-auto space-y-2 pr-1">
+                {filteredSabdakoshEntries.length === 0 ? (
+                  <div className="text-center py-6 text-xs text-slate-500 bg-slate-50 rounded-lg border border-slate-200">
+                    कुनै शब्द फेला परेन। माथिबाट नयाँ शब्दहरू थप्न सक्नुहुन्छ।
+                  </div>
+                ) : (
+                  filteredSabdakoshEntries.slice(0, sabdakoshDisplayLimit).map(e => {
+                    const isSpeaking = speakingSabdakoshId === e.id;
+                    const isDeleting = deletingSabdakoshId === e.id;
+                    return (
+                      <div
+                        key={e.id}
+                        className="rounded-lg border border-amber-200 bg-amber-50/30 p-2.5 text-xs space-y-1.5 transition-colors hover:bg-amber-50/60"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <strong className="text-amber-950 font-bold text-sm">
+                              {e.word}
+                            </strong>
+                            {e.romanized && (
+                              <span className="text-[11px] text-slate-500 italic">
+                                ({e.romanized})
+                              </span>
+                            )}
+                            {e.englishTerm && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-medium">
+                                {e.englishTerm}
+                              </span>
+                            )}
+                            {e.category && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+                                {e.category}
+                              </span>
+                            )}
+                            {e.page && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-amber-300 text-amber-800">
+                                पृ. {toDevaDigits(e.page)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (isSpeaking) {
+                                  stopSabdakoshSpeech();
+                                  setSpeakingSabdakoshId(null);
+                                } else {
+                                  setSpeakingSabdakoshId(e.id);
+                                  speakSabdakoshEntry(e, () => setSpeakingSabdakoshId(null));
+                                }
+                              }}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
+                                isSpeaking
+                                  ? 'bg-rose-600 text-white animate-pulse'
+                                  : 'bg-amber-600 hover:bg-amber-700 text-white'
+                              }`}
+                              title="TTS आवाज परीक्षण गर्नुहोस्"
+                            >
+                              {isSpeaking ? (
+                                <>
+                                  <Square className="w-2.5 h-2.5" />
+                                  <span>रोक्नुहोस्</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-2.5 h-2.5" />
+                                  <span>आवाज</span>
+                                </>
+                              )}
+                            </button>
+
+                            {confirmDeleteSabdakoshId === e.id ? (
+                              <span className="inline-flex items-center gap-1 bg-rose-50 border border-rose-200 rounded px-1.5 py-0.5 text-[10px]">
+                                <button
+                                  type="button"
+                                  disabled={isDeleting}
+                                  onClick={() => void handleDeleteSabdakoshWord(e.id, e.word)}
+                                  className="font-bold text-rose-700 hover:underline cursor-pointer"
+                                >
+                                  हो हटाउनुहोस्
+                                </button>
+                                <span className="text-slate-300">|</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteSabdakoshId(null)}
+                                  className="text-slate-600 hover:underline cursor-pointer"
+                                >
+                                  रद्द
+                                </button>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmDeleteSabdakoshId(e.id)}
+                                className="p-1.5 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer transition-colors"
+                                title="यो शब्द Turso र GitHub बाट हटाउनुहोस्"
+                                aria-label={`${e.word} हटाउनुहोस्`}
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="text-slate-700 leading-relaxed text-[11px] bg-white p-2 rounded border border-amber-200/50">
+                          {e.meaningNepali}
+                        </div>
+
+                        {e.referenceLaw && (
+                          <div className="text-[10px] text-slate-500">
+                            स्रोत: <span className="text-slate-700 font-medium">{e.referenceLaw}</span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+                {filteredSabdakoshEntries.length > sabdakoshDisplayLimit && (
+                  <div className="pt-1 text-center">
+                    <button
+                      type="button"
+                      onClick={() => setSabdakoshDisplayLimit(lim => lim + 60)}
+                      className="px-3 py-1.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-950 font-semibold text-xs cursor-pointer"
+                    >
+                      थप ६० वटा देखाउनुहोस् ({toDevaDigits(filteredSabdakoshEntries.length - sabdakoshDisplayLimit)} बाँकी)
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+          )}
 
           {/* Owner-Only: Single Owner + Admin Accounts Management (Turso + GitHub data/admins.json) */}
-          {isOwner && (
+          {isOwner && masterSection === 'admins-backup' && (
             <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
@@ -1442,7 +2237,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
           )}
 
           {/* Owner-Only: Legacy Firestore Migration Tool (Download JSON + Direct Migrate to Turso & GitHub) */}
-          {isOwner && (
+          {isOwner && masterSection === 'admins-backup' && (
             <div className="rounded-xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50/40 via-white to-emerald-50/30 p-4 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
@@ -1486,10 +2281,21 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                   <Database className={`w-3.5 h-3.5 ${migratingLegacy ? 'animate-pulse' : ''}`} />
                   <span>
                     {migratingLegacy
-                      ? legacyProgress || 'Turso + GitHub मा सिंक हुँदैछ...'
-                      : 'Sync All Old Data to Turso & GitHub'}
+                      ? legacyProgress || 'Turso र GitHub मा सिंक हुँदैछ...'
+                      : 'पुरानो सबै डेटा Turso र GitHub मा सिंक गर्नुहोस्'}
                   </span>
                 </button>
+
+                {migratingLegacy && (
+                  <button
+                    type="button"
+                    onClick={handleCancelLegacyMigrate}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>रद्द गर्नुहोस्</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -1499,9 +2305,51 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                   title="Turso + Firestore बाट आजको पूर्ण ब्याकअप GitHub backups/daily-backup.json मा तुरुन्त सेभ गर्नुहोस्"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${runningDailyBackup ? 'animate-spin' : ''}`} />
-                  <span>{runningDailyBackup ? 'ब्याकअप हुँदैछ...' : 'Daily Backup अबै चलाउनुहोस्'}</span>
+                  <span>{runningDailyBackup ? 'ब्याकअप हुँदैछ...' : 'दैनिक ब्याकअप अहिले चलाउनुहोस्'}</span>
                 </button>
               </div>
+
+              {migratingLegacy && legacyProgressDetail && (
+                <div className="rounded-lg bg-emerald-50/90 border border-emerald-200 p-3 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-emerald-950 truncate">
+                      {legacyProgress || legacyProgressDetail.label}
+                    </span>
+                    <span className="font-bold text-emerald-800 tabular-nums shrink-0">
+                      {toDevaDigits(legacyProgressDetail.current)} /{' '}
+                      {toDevaDigits(legacyProgressDetail.total)} (
+                      {toDevaDigits(
+                        Math.min(
+                          100,
+                          Math.round(
+                            (legacyProgressDetail.current / Math.max(1, legacyProgressDetail.total)) *
+                              100
+                          )
+                        )
+                      )}
+                      %)
+                    </span>
+                  </div>
+                  <div className="h-2 w-full rounded-full bg-emerald-100 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-200"
+                      style={{
+                        width: `${Math.max(
+                          3,
+                          Math.min(
+                            100,
+                            Math.round(
+                              (legacyProgressDetail.current /
+                                Math.max(1, legacyProgressDetail.total)) *
+                                100
+                            )
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
 
               {legacyBundle && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
@@ -1640,6 +2488,59 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
               </div>
             </div>
 
+            {batchProgress && batchProgress.active && batchProgress.taskType === 'github-sync' && (
+              <div className="rounded-lg bg-emerald-50/90 border border-emerald-200 p-3 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-bold text-emerald-950 truncate">{batchProgress.title}</div>
+                    <div className="text-[11px] text-emerald-800 truncate">
+                      {batchProgress.itemLabel}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-bold text-emerald-900 tabular-nums">
+                      {toDevaDigits(batchProgress.current)} / {toDevaDigits(batchProgress.total)} (
+                      {toDevaDigits(
+                        Math.min(
+                          100,
+                          Math.round(
+                            (batchProgress.current / Math.max(1, batchProgress.total)) * 100
+                          )
+                        )
+                      )}
+                      %)
+                    </span>
+                    {onCancelBatchOperation && (
+                      <button
+                        type="button"
+                        onClick={onCancelBatchOperation}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] cursor-pointer whitespace-nowrap"
+                      >
+                        <XCircle className="w-3 h-3" />
+                        <span>रद्द गर्नुहोस्</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <div className="h-2 w-full rounded-full bg-emerald-100 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-200"
+                    style={{
+                      width: `${Math.max(
+                        3,
+                        Math.min(
+                          100,
+                          Math.round(
+                            (batchProgress.current / Math.max(1, batchProgress.total)) * 100
+                          )
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
             {editingGithubConfig && onSaveGithubRepoConfig && (
               <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-2.5 text-xs">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1704,7 +2605,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setDraftGithubRepo('sushilpandeysp2026-git/Dafa');
+                      setDraftGithubRepo('sushilpandeysp2026-git/dafa');
                       setDraftGithubBranch('main');
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-slate-700 font-medium text-xs cursor-pointer"
@@ -1940,18 +2841,27 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
 
           {/* Repo Added/Changed PDFs Manager: Modify / Remove / External AI 10-Col Update */}
           <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3 shadow-2xs">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
               <div>
                 <h3 className="font-bold text-slate-900 text-sm sm:text-base flex items-center gap-2">
                   <FolderOpen className="w-4 h-4 text-amber-600 shrink-0" />
                   <span>
-                    रिपोमा थपिएका / परिमार्जित PDF व्यवस्थापन ({toDevaDigits(repoManagedDocs.length)})
+                    रिपोमा थपिएका / परिमार्जित PDF व्यवस्थापन ({toDevaDigits(filteredRepoManagedDocs.length)}/{toDevaDigits(repoManagedDocs.length)})
                   </span>
                 </h3>
                 <p className="text-[11px] text-slate-500">
                   आधिकारिक पोर्टल, GitHub वा प्रयोगकर्ता अपलोडबाट रिपोमा सेभ भएका नयाँ PDF को नाम/फोल्डर परिमार्जन गर्न, बाह्य AI बाट १०-स्तम्भ डेटा सेभ गर्न वा हटाउन सक्नुहुन्छ।
                 </p>
               </div>
+              {repoManagedDocs.length > 5 && (
+                <input
+                  type="text"
+                  value={repoDocSearch}
+                  onChange={e => setRepoDocSearch(e.target.value)}
+                  placeholder="PDF नाम वा फोल्डर खोज्नुहोस्..."
+                  className="text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-slate-50 focus:bg-white focus:outline-none focus:ring-1 focus:ring-amber-500 w-full sm:w-56 shrink-0"
+                />
+              )}
             </div>
 
             {editingRepoDoc && (
@@ -2077,13 +2987,15 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
               </form>
             )}
 
-            {repoManagedDocs.length === 0 ? (
+            {filteredRepoManagedDocs.length === 0 ? (
               <p className="text-xs text-slate-500">
-                हालसम्म अतिरिक्त रूपमा रिपोमा थपिएको नयाँ PDF छैन। माथिबाट आधिकारिक पोर्टल वा GitHub बाट तान्न सक्नुहुन्छ।
+                {repoDocSearch.trim()
+                  ? 'खोजसँग मिल्ने कुनै PDF भेटिएन।'
+                  : 'हालसम्म अतिरिक्त रूपमा रिपोमा थपिएको नयाँ PDF छैन। माथिबाट आधिकारिक पोर्टल वा GitHub बाट तान्न सक्नुहुन्छ।'}
               </p>
             ) : (
-              <div className="divide-y divide-slate-100">
-                {repoManagedDocs.map(doc => (
+              <div className="divide-y divide-slate-100 max-h-[28rem] overflow-y-auto pr-1">
+                {filteredRepoManagedDocs.map(doc => (
                   <div
                     key={doc.path}
                     className="py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs"
@@ -2218,6 +3130,17 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
           'हाल कुनै “नयाँ थप PDF” स्वीकृतिका लागि प्रतीक्षारत छैन।',
           'emerald'
         )}
+
+      {/* Sub-Window 4: खोज गुणस्तर तथा स्व-सुधार प्रयोगशाला */}
+      {subWindow === 'search-qa' && (
+        <SearchQualityLabPanel
+          allRows={allRows}
+          documents={documents}
+          cachedDafaMap={cachedDafaMap || new Map()}
+          cachedPdfSummaries={cachedPdfSummaries}
+          onOpenPdf={onOpenApprovedPdf}
+        />
+      )}
     </FontSizeScope>
   );
 };

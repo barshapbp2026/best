@@ -1,7 +1,29 @@
-import { useState, useEffect, useCallback } from 'react';
-import { onAuthStateChanged, signInWithPopup, signInWithRedirect, type User } from 'firebase/auth';
+import { useCallback, useSyncExternalStore } from 'react';
+import {
+  browserPopupRedirectResolver,
+  getRedirectResult,
+  onAuthStateChanged,
+  signInWithPopup,
+  signInWithRedirect,
+  type User,
+} from 'firebase/auth';
 import { auth, googleProvider } from '../firebase';
+import {
+  clearInMemoryGoogleSession,
+  getActiveAuthBearerToken,
+  getActiveAuthUser,
+  getConfiguredGoogleClientId,
+  isAllowedDefaultGisOrigin,
+  isExplicitGoogleClientIdConfigured,
+  readPersistedGoogleProfileHint,
+  registerSilentGoogleTokenRefresher,
+  setInMemoryGoogleSession,
+  subscribeActiveAuthUser,
+} from './googleAuthSession';
 import { safeFetchJson } from './safeFetchJson';
+
+export const AUTH_ERROR_EVENT = 'nepal_legal_auth_error_v1';
+const PENDING_REDIRECT_STORAGE_KEY = 'nepal_legal_pending_redirect_v1';
 
 export interface UnifiedSignInOptions {
   onError?: (message: string) => void;
@@ -10,9 +32,288 @@ export interface UnifiedSignInOptions {
 
 let activeSignInPromise: Promise<User | null> | null = null;
 
+function isInsideIframe(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+}
+
+function reportSignInError(message: string, options?: UnifiedSignInOptions): void {
+  if (options?.onError) {
+    options.onError(message);
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_ERROR_EVENT, { detail: message }));
+  }
+}
+
+function formatSignInErrorMessage(
+  err: any,
+  host: string,
+  projectHint: string
+): string {
+  const code = String(err?.code || '');
+  const originStr = typeof window !== 'undefined' ? window.location.origin : host;
+  if (code === 'auth/unauthorized-domain') {
+    return `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`;
+  }
+  if (code === 'gis/unauthorized-origin') {
+    return `यो डोमेन (${host}) Google OAuth Client को Authorized JavaScript origins मा थपिएको छैन। Google Cloud Console${projectHint} → Credentials → OAuth 2.0 Web Client → Authorized JavaScript origins मा "${originStr}" थप्नुहोस्।`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन। कृपया इन्टरनेट जडान वा पपअप सेटिङ जाँच गरी पुनः प्रयास गर्नुहोस्।';
+  }
+  if (code === 'auth/popup-blocked' || code === 'gis/popup-blocked') {
+    return 'ब्राउजरले Google Sign-In पपअप ब्लक गरेको छ: कृपया पपअप अनुमति (Allow Pop-ups) दिएर पुन: बटन थिच्नुहोस्।';
+  }
+  if (code === 'auth/operation-not-supported-in-this-environment') {
+    return 'यो ब्राउजर वा Iframe वातावरणमा Google Sign-In पपअप अवरुद्ध भयो। कृपया मुख्य ट्याबमा खोलेर वा पपअप अनुमति दिएर प्रयास गर्नुहोस्।';
+  }
+  if (code === 'auth/missing-initial-state' || code === 'auth/no-auth-event') {
+    return 'मोबाइल ब्राउजरको थर्ड-पार्टी स्टोरेज प्रतिबन्धले Redirect लगइन अधुरो भयो। कृपया Chrome Settings मा Pop-ups र Third-party cookies अनुमति दिई पुनः Sign-In थिच्नुहोस्।';
+  }
+  return `Google Sign-In असफल भयो${code ? ` (${code})` : ''}: ${err?.message || 'अज्ञात त्रुटि'}`;
+}
+
+async function signInWithDirectGoogleOAuth(
+  clientId: string,
+  options?: { loginHint?: string }
+): Promise<User> {
+  const oauth2 = typeof window !== 'undefined' ? (window as any).google?.accounts?.oauth2 : null;
+  if (!clientId || !oauth2 || typeof oauth2.initTokenClient !== 'function') {
+    throw Object.assign(new Error('Google Identity Services not ready'), { code: 'gis/unavailable' });
+  }
+  const promptMode = 'select_account';
+  const timeoutMs = 90_000;
+
+  const tokenResp = await new Promise<{ access_token: string; expires_in?: number }>(
+    (resolve, reject) => {
+      let settled = false;
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          reject(Object.assign(new Error('Google Sign-In समय सकियो।'), { code: 'gis/timeout' }));
+        }
+      }, timeoutMs);
+
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        fn();
+      };
+
+      try {
+        const clientConfig: Record<string, any> = {
+          client_id: clientId,
+          scope: 'openid email profile',
+          prompt: promptMode,
+          callback: (resp: any) => {
+            if (resp?.error) {
+              const errStr = String(resp.error);
+              const mappedCode =
+                errStr === 'access_denied'
+                  ? 'auth/popup-closed-by-user'
+                  : errStr === 'popup_failed_to_open'
+                  ? 'gis/popup-blocked'
+                  : `gis/${errStr}`;
+              finish(() =>
+                reject(
+                  Object.assign(new Error(String(resp.error_description || errStr)), {
+                    code: mappedCode,
+                  })
+                )
+              );
+              return;
+            }
+            if (!resp?.access_token) {
+              finish(() =>
+                reject(
+                  Object.assign(new Error('Google access token प्राप्त भएन।'), {
+                    code: 'gis/no-token',
+                  })
+                )
+              );
+              return;
+            }
+            finish(() =>
+              resolve({
+                access_token: String(resp.access_token),
+                expires_in: Number(resp.expires_in) || 3600,
+              })
+            );
+          },
+          error_callback: (err: any) => {
+            const type = String(err?.type || 'unknown');
+            const mappedCode =
+              type === 'popup_closed'
+                ? 'auth/popup-closed-by-user'
+                : type === 'popup_failed_to_open'
+                ? 'gis/popup-blocked'
+                : `gis/${type}`;
+            finish(() =>
+              reject(Object.assign(new Error(String(err?.message || type)), { code: mappedCode }))
+            );
+          },
+        };
+        if (options?.loginHint) {
+          clientConfig.login_hint = options.loginHint;
+        }
+        const tokenClient = oauth2.initTokenClient(clientConfig);
+        const reqOpts: Record<string, string> = { prompt: promptMode };
+        if (options?.loginHint) {
+          reqOpts.login_hint = options.loginHint;
+        }
+        tokenClient.requestAccessToken(reqOpts);
+      } catch (initErr: any) {
+        finish(() =>
+          reject(
+            Object.assign(new Error(String(initErr?.message || 'GIS init error')), {
+              code: 'gis/init-failed',
+            })
+          )
+        );
+      }
+    }
+  );
+
+  const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    headers: { Authorization: `Bearer ${tokenResp.access_token}` },
+  });
+  if (!profileRes.ok) {
+    throw Object.assign(new Error('Google प्रयोगकर्ता विवरण प्राप्त हुन सकेन।'), {
+      code: 'gis/userinfo-failed',
+    });
+  }
+  const profile = (await profileRes.json()) as any;
+  const email = String(profile?.email || '').trim().toLowerCase();
+  const sub = String(profile?.sub || '').trim();
+  const emailVerified = profile?.email_verified === true || profile?.email_verified === 'true';
+
+  if (!email || !sub) {
+    throw Object.assign(new Error('Google खाताको इमेल प्राप्त हुन सकेन।'), {
+      code: 'gis/invalid-profile',
+    });
+  }
+  if (!emailVerified) {
+    throw Object.assign(new Error('कृपया प्रमाणित (Verified) Google इमेल प्रयोग गर्नुहोस्।'), {
+      code: 'gis/unverified-email',
+    });
+  }
+
+  const user = setInMemoryGoogleSession(
+    {
+      sub,
+      email,
+      emailVerified: true,
+      name: typeof profile?.name === 'string' ? profile.name : undefined,
+      picture: typeof profile?.picture === 'string' ? profile.picture : undefined,
+    },
+    tokenResp.access_token,
+    tokenResp.expires_in
+  );
+  void refreshAccountGeminiKeyStatus(user, true);
+  return user;
+}
+
+let silentRestorePromise: Promise<User | null> | null = null;
+
+/**
+ * Restores a signed-in user session on page reload or before token expiry via the server's
+ * HttpOnly signed session cookie (/api/admins?session=restore). Never invokes popup/GIS windows
+ * automatically outside a user click (prevents browser popup-blocker / GSI_LOGGER errors).
+ */
+export async function attemptSilentGoogleSessionRestore(emailOverride?: string): Promise<User | null> {
+  if (typeof window === 'undefined') return null;
+
+  try {
+    await auth.authStateReady();
+  } catch {
+    // ignore authStateReady error
+  }
+
+  const active = getActiveAuthUser();
+  if (active && !emailOverride) return active;
+
+  const hint = readPersistedGoogleProfileHint();
+  if (!hint?.email && !emailOverride) {
+    return null;
+  }
+
+  if (silentRestorePromise) return silentRestorePromise;
+
+  silentRestorePromise = (async () => {
+    try {
+      const res = await fetch('/api/admins?session=restore', {
+        method: 'GET',
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      if (!res.ok) return null;
+      const data = (await res.json().catch(() => null)) as any;
+      if (!data?.authenticated || !data?.sessionToken || !data?.email || !data?.uid) {
+        return null;
+      }
+
+      const restoredUser = setInMemoryGoogleSession(
+        {
+          uid: String(data.uid),
+          sub: String(data.uid),
+          email: String(data.email),
+          emailVerified: true,
+          name: typeof data.displayName === 'string' ? data.displayName : hint?.name,
+          picture: hint?.picture,
+        },
+        String(data.sessionToken),
+        Number(data.expiresIn) || 43200
+      );
+      void refreshAccountGeminiKeyStatus(restoredUser, true);
+      return restoredUser;
+    } catch {
+      return null;
+    } finally {
+      silentRestorePromise = null;
+    }
+  })();
+
+  return silentRestorePromise;
+}
+
+if (typeof window !== 'undefined') {
+  registerSilentGoogleTokenRefresher(emailHint => attemptSilentGoogleSessionRestore(emailHint));
+}
+
+/**
+ * Only resolves redirect auth if a redirect login was actually initiated in this tab.
+ * Avoids opening hidden cross-origin /__/auth/iframe on normal app boot (prevents mobile 5s PING_TIMEOUT errors).
+ */
+export async function consumePendingGoogleRedirectResult(): Promise<User | null> {
+  if (typeof window === 'undefined') return null;
+  let hasPending = false;
+  try {
+    hasPending = window.sessionStorage.getItem(PENDING_REDIRECT_STORAGE_KEY) === '1';
+    if (hasPending) {
+      window.sessionStorage.removeItem(PENDING_REDIRECT_STORAGE_KEY);
+    }
+  } catch {
+    hasPending = false;
+  }
+
+  if (!hasPending) {
+    return null;
+  }
+
+  const cred = await getRedirectResult(auth, browserPopupRedirectResolver);
+  return cred?.user || null;
+}
+
 /**
  * Single unified Google Sign-In entry point shared across Navbar, App, and all AI features.
- * Deduplicates concurrent clicks and automatically populates session + Gemini key status.
+ * Deduplicates concurrent clicks, retries once on transient iframe ping timeout, and never leaks unhandled rejections.
  */
 export async function signInWithGoogleUnified(
   options?: UnifiedSignInOptions
@@ -24,47 +325,106 @@ export async function signInWithGoogleUnified(
   const run = async (): Promise<User | null> => {
     const host = typeof window !== 'undefined' ? window.location.hostname : '';
     const projectHint = options?.projectId ? ` (${options.projectId})` : '';
-    try {
-      const cred = await signInWithPopup(auth, googleProvider);
+    const googleClientId = getConfiguredGoogleClientId();
+
+    // Primary on registered GIS origins (AI Studio / localhost) or when explicit VITE_GOOGLE_CLIENT_ID is configured:
+    // On custom Vercel domains without VITE_GOOGLE_CLIENT_ID, skip bundled AI Studio oAuthClientId (prevents Error 400: origin_mismatch)
+    // and go straight to Firebase signInWithPopup (which routes via Firebase authDomain + Authorized Domains).
+    const canTryDirectGis =
+      Boolean(googleClientId) &&
+      (isExplicitGoogleClientIdConfigured() || isAllowedDefaultGisOrigin());
+
+    if (
+      canTryDirectGis &&
+      typeof window !== 'undefined' &&
+      typeof (window as any).google?.accounts?.oauth2?.initTokenClient === 'function'
+    ) {
+      try {
+        const hintEmail = readPersistedGoogleProfileHint()?.email;
+        return await signInWithDirectGoogleOAuth(googleClientId, { loginHint: hintEmail });
+      } catch (gisErr: any) {
+        const gisCode = String(gisErr?.code || '');
+        if (gisCode === 'auth/popup-closed-by-user') {
+          return null;
+        }
+        if (gisCode === 'gis/unverified-email') {
+          reportSignInError(formatSignInErrorMessage(gisErr, host, projectHint), options);
+          return null;
+        }
+        // For client/script availability or popup-origin issues, fall through to Firebase Google popup provider
+      }
+    }
+
+    // Clear any stale GIS session before Firebase popup fallback
+    const attemptPopup = async () => {
+      clearInMemoryGoogleSession(false);
+      const cred = await signInWithPopup(auth, googleProvider, browserPopupRedirectResolver);
       if (cred.user) {
         await refreshAccountGeminiKeyStatus(cred.user, true);
       }
       return cred.user || null;
+    };
+
+    try {
+      return await attemptPopup();
     } catch (err: any) {
-      const code = String(err?.code || '');
+      let currentErr = err;
+      let code = String(currentErr?.code || '');
+
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return null;
       }
-      if (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment') {
+
+      // Firebase Auth's gapi iframe ping uses a 5s timeout on mobile/web; wait briefly for script warm-up and retry once if online
+      if (
+        code === 'auth/network-request-failed' &&
+        (typeof navigator === 'undefined' || navigator.onLine !== false)
+      ) {
         try {
-          await signInWithRedirect(auth, googleProvider);
-          return null;
-        } catch (redirErr: any) {
-          const rCode = String(redirErr?.code || code);
-          const msg =
-            rCode === 'auth/unauthorized-domain'
-              ? `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`
-              : `ब्राउजरले Google Sign-In पपअप ब्लक गरेको छ र Redirect पनि हुन सकेन (${rCode}): कृपया साइट सेटिङमा Pop-ups Allow गर्नुहोस्।`;
-          if (options?.onError) {
-            options.onError(msg);
+          await new Promise(resolve => setTimeout(resolve, 450));
+          return await attemptPopup();
+        } catch (retryErr: any) {
+          currentErr = retryErr;
+          code = String(retryErr?.code || '');
+          if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
             return null;
           }
-          throw redirErr;
+          if (code === 'auth/popup-blocked') {
+            reportSignInError(
+              'नेटवर्क ढिलो भएकोले पपअप रोकियो — कृपया पुन: "Google Sign-In" बटन थिच्नुहोस्।',
+              options
+            );
+            return null;
+          }
         }
       }
-      if (code === 'auth/unauthorized-domain') {
-        const msg = `यो डोमेन (${host}) Firebase Authentication को Authorized Domains मा थपिएको छैन। Firebase Console${projectHint} → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`;
-        if (options?.onError) {
-          options.onError(msg);
+
+      if (
+        (code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment') &&
+        !isInsideIframe()
+      ) {
+        try {
+          try {
+            window.sessionStorage.setItem(PENDING_REDIRECT_STORAGE_KEY, '1');
+          } catch {
+            // ignore storage errors
+          }
+          await signInWithRedirect(auth, googleProvider, browserPopupRedirectResolver);
+          return null;
+        } catch (redirErr: any) {
+          try {
+            window.sessionStorage.removeItem(PENDING_REDIRECT_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
+          reportSignInError(formatSignInErrorMessage(redirErr, host, projectHint), options);
           return null;
         }
-      } else if (options?.onError) {
-        options.onError(
-          `Google Sign-In असफल भयो${code ? ` (${code})` : ''}: ${err?.message || 'अज्ञात त्रुटि'}`
-        );
-        return null;
       }
-      throw err;
+
+      reportSignInError(formatSignInErrorMessage(currentErr, host, projectHint), options);
+      return null;
     }
   };
 
@@ -82,15 +442,12 @@ export async function getFirebaseAuthHeaders(
     ...(extraHeaders || {}),
   };
   try {
-    const user = auth.currentUser;
-    if (user) {
-      const token = await user.getIdToken();
-      if (token) {
-        headers.Authorization = `Bearer ${token}`;
-      }
+    const token = await getActiveAuthBearerToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
     }
   } catch {
-    // non-fatal if Firebase token retrieval fails
+    // non-fatal if Google token retrieval fails
   }
   return headers;
 }
@@ -173,8 +530,8 @@ interface AccountKeySnapshot {
 const initialGuest = readStoredGuestKey();
 
 let sharedSnapshot: AccountKeySnapshot = {
-  currentUser: typeof window !== 'undefined' ? auth.currentUser : null,
-  isSignedIn: typeof window !== 'undefined' ? Boolean(auth.currentUser) : false,
+  currentUser: typeof window !== 'undefined' ? getActiveAuthUser() : null,
+  isSignedIn: typeof window !== 'undefined' ? Boolean(getActiveAuthUser()) : false,
   isLoadingAccountKey: false,
   hasAccountKey: false,
   hasGuestKey: Boolean(initialGuest),
@@ -190,19 +547,39 @@ let sharedSnapshot: AccountKeySnapshot = {
 let authListenerAttached = false;
 let lastLoadedUid = '';
 let inFlightFetchUid = '';
+const storeListeners = new Set<() => void>();
 
 function emitSnapshot(next: AccountKeySnapshot) {
   sharedSnapshot = next;
+  for (const listener of storeListeners) {
+    try {
+      listener();
+    } catch {
+      // ignore subscriber error
+    }
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(KEY_SYNC_EVENT, { detail: next }));
   }
+}
+
+function subscribeSnapshot(listener: () => void): () => void {
+  ensureAuthListener();
+  storeListeners.add(listener);
+  return () => {
+    storeListeners.delete(listener);
+  };
+}
+
+function getSnapshot(): AccountKeySnapshot {
+  return sharedSnapshot;
 }
 
 export async function refreshAccountGeminiKeyStatus(
   userOverride?: User | null,
   force = false
 ): Promise<AccountKeySnapshot> {
-  const user = userOverride !== undefined ? userOverride : auth.currentUser;
+  const user = userOverride !== undefined ? userOverride : getActiveAuthUser();
   const guest = readStoredGuestKey();
 
   if (!user) {
@@ -266,6 +643,45 @@ export async function refreshAccountGeminiKeyStatus(
       return next;
     }
 
+    // If user previously entered a valid guest key before logging in and has no saved account key yet,
+    // auto-promote & save that key encrypted to their Google account in Turso!
+    if (ok && !data?.hasKey && guest?.apiKey && guest.apiKey.length >= 15) {
+      try {
+        const promoteRes = await safeFetchJson('/api/user-gemini-key', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ apiKey: guest.apiKey }),
+        });
+        if (promoteRes.ok && promoteRes.data?.hasKey) {
+          const promotedSnap: AccountKeySnapshot = {
+            currentUser: user,
+            isSignedIn: true,
+            isLoadingAccountKey: false,
+            hasAccountKey: true,
+            hasGuestKey: true,
+            guestApiKey: guest.apiKey,
+            keyHint: String(promoteRes.data.keyHint || guest.keyHint || ''),
+            keyStatus: 'valid',
+            keyMessage: 'खातामा अटो-सेभ र लिङ्क गरिएको ✓',
+            verifiedMeta: {
+              model: promoteRes.data.model || promoteRes.data.preferredModel || guest.model,
+              vertexai:
+                typeof promoteRes.data.vertexai === 'boolean'
+                  ? promoteRes.data.vertexai
+                  : guest.vertexai,
+            },
+          };
+          emitSnapshot(promotedSnap);
+          return promotedSnap;
+        }
+      } catch {
+        // Non-fatal fallback to guest key
+      }
+    }
+
     const noKeySnap: AccountKeySnapshot = {
       currentUser: user,
       isSignedIn: true,
@@ -306,8 +722,15 @@ function ensureAuthListener() {
   if (authListenerAttached || typeof window === 'undefined') return;
   authListenerAttached = true;
   onAuthStateChanged(auth, user => {
+    void refreshAccountGeminiKeyStatus(user || getActiveAuthUser(), false);
+  });
+  subscribeActiveAuthUser(user => {
     void refreshAccountGeminiKeyStatus(user, false);
   });
+  const activeUser = getActiveAuthUser();
+  if (activeUser && lastLoadedUid !== activeUser.uid) {
+    void refreshAccountGeminiKeyStatus(activeUser, false);
+  }
 }
 
 export function openAccountGeminiKeyModal() {
@@ -316,35 +739,17 @@ export function openAccountGeminiKeyModal() {
   }
 }
 
+const signInWithGoogleStable = async (options?: UnifiedSignInOptions): Promise<User | null> => {
+  return signInWithGoogleUnified(options);
+};
+
 export function useUserGeminiKeySession() {
-  const [state, setState] = useState<AccountKeySnapshot>(() => {
-    ensureAuthListener();
-    return sharedSnapshot;
-  });
+  const state = useSyncExternalStore(subscribeSnapshot, getSnapshot, getSnapshot);
 
-  useEffect(() => {
-    ensureAuthListener();
-    const onSync = (e: Event) => {
-      const custom = e as CustomEvent<AccountKeySnapshot>;
-      if (custom.detail) {
-        setState(custom.detail);
-      } else {
-        setState(sharedSnapshot);
-      }
-    };
-    window.addEventListener(KEY_SYNC_EVENT, onSync);
-    if (auth.currentUser && lastLoadedUid !== auth.currentUser.uid) {
-      void refreshAccountGeminiKeyStatus(auth.currentUser, false);
-    }
-    return () => window.removeEventListener(KEY_SYNC_EVENT, onSync);
-  }, []);
-
-  const signInWithGoogle = useCallback(async (options?: UnifiedSignInOptions): Promise<User | null> => {
-    return signInWithGoogleUnified(options);
-  }, []);
+  const signInWithGoogle = signInWithGoogleStable;
 
   const saveAccountApiKey = useCallback(async (rawApiKey: string): Promise<{ ok: boolean; message: string }> => {
-    const user = auth.currentUser;
+    const user = getActiveAuthUser();
     if (!user) {
       return { ok: false, message: 'पहिले Google Sign-In गर्नुहोस्।' };
     }
@@ -427,7 +832,7 @@ export function useUserGeminiKeySession() {
         return { ok: false, message: 'कृपया मान्य Gemini API Key (AIza...) Paste गर्नुहोस्।' };
       }
 
-      if (auth.currentUser) {
+      if (getActiveAuthUser()) {
         return saveAccountApiKey(trimmed);
       }
 
@@ -491,10 +896,11 @@ export function useUserGeminiKeySession() {
     [saveAccountApiKey]
   );
 
-  const clearAccountApiKey = useCallback(async (): Promise<void> => {
+  const clearAccountApiKey = useCallback(async (): Promise<{ ok: boolean; message: string }> => {
     clearStoredGuestKey();
-    const user = auth.currentUser;
+    const user = getActiveAuthUser();
     if (!user) {
+      lastLoadedUid = '';
       emitSnapshot({
         currentUser: null,
         isSignedIn: false,
@@ -507,17 +913,35 @@ export function useUserGeminiKeySession() {
         keyMessage: '',
         verifiedMeta: {},
       });
-      return;
+      return { ok: true, message: 'व्यक्तिगत Gemini Key हटाइयो। अब नयाँ Key राख्न सक्नुहुन्छ।' };
     }
     try {
       const token = await user.getIdToken();
-      await safeFetchJson('/api/user-gemini-key', {
+      const { ok, data } = await safeFetchJson('/api/user-gemini-key', {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       });
-    } catch {
-      // ignore error
+      if (!ok) {
+        const errMsg = data?.error || data?.messageNe || 'खाताबाट Gemini Key हटाउन सकिएन। कृपया पुनः प्रयास गर्नुहोस्।';
+        emitSnapshot({
+          ...sharedSnapshot,
+          hasGuestKey: false,
+          guestApiKey: '',
+          keyMessage: errMsg,
+        });
+        return { ok: false, message: errMsg };
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'नेटवर्क त्रुटि: Gemini Key हटाउन सकिएन।';
+      emitSnapshot({
+        ...sharedSnapshot,
+        hasGuestKey: false,
+        guestApiKey: '',
+        keyMessage: errMsg,
+      });
+      return { ok: false, message: errMsg };
     }
+    lastLoadedUid = '';
     emitSnapshot({
       currentUser: user,
       isSignedIn: true,
@@ -530,6 +954,7 @@ export function useUserGeminiKeySession() {
       keyMessage: '',
       verifiedMeta: {},
     });
+    return { ok: true, message: 'Gemini Key हटाइयो। अब नयाँ Key राख्न सक्नुहुन्छ।' };
   }, []);
 
   const hasPersonalKey = Boolean(state.hasAccountKey || state.hasGuestKey);
@@ -555,6 +980,6 @@ export function useUserGeminiKeySession() {
     savePersonalApiKey,
     clearAccountApiKey,
     clearPersonalApiKey: clearAccountApiKey,
-    refreshAccountKeyStatus: () => refreshAccountGeminiKeyStatus(auth.currentUser, true),
+    refreshAccountKeyStatus: () => refreshAccountGeminiKeyStatus(getActiveAuthUser(), true),
   };
 }

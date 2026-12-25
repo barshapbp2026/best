@@ -8,22 +8,92 @@ import { defineConfig, type Plugin } from 'vite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function copyRepoDataToPublicPlugin(): Plugin {
-  const syncFiles = () => {
-    const dataDir = path.resolve(__dirname, 'data');
-    const publicDataDir = path.resolve(__dirname, 'public', 'data');
-    for (const fileName of ['summaries.json', 'pdfs.json', 'updafa_inventory.json']) {
-      const src = path.join(dataDir, fileName);
-      const dest = path.join(publicDataDir, fileName);
-      try {
-        if (!fs.existsSync(src)) continue;
-        fs.mkdirSync(publicDataDir, { recursive: true });
-        if (fs.existsSync(dest)) {
-          const sStat = fs.statSync(src);
-          const dStat = fs.statSync(dest);
-          if (sStat.size === dStat.size && sStat.mtimeMs <= dStat.mtimeMs) continue;
+function copyDirRecursiveSync(
+  srcDir: string,
+  destDir: string,
+  options?: { excludeSubpaths?: string[]; preferHardlink?: boolean }
+) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(destDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (
+      options?.excludeSubpaths?.some(
+        sub => srcPath.endsWith(path.sep + sub) || srcPath.endsWith('/' + sub)
+      )
+    ) {
+      continue;
+    }
+    if (entry.isDirectory()) {
+      copyDirRecursiveSync(srcPath, destPath, options);
+    } else if (entry.isFile()) {
+      const sStat = fs.statSync(srcPath);
+      if (fs.existsSync(destPath)) {
+        const dStat = fs.statSync(destPath);
+        if (options?.preferHardlink && sStat.ino === dStat.ino && sStat.dev === dStat.dev) {
+          continue;
         }
-        fs.copyFileSync(src, dest);
+        if (sStat.size === dStat.size && sStat.mtimeMs <= dStat.mtimeMs) continue;
+        if (options?.preferHardlink) {
+          try {
+            fs.unlinkSync(destPath);
+          } catch {
+            // fallback below
+          }
+        }
+      }
+      if (options?.preferHardlink) {
+        try {
+          fs.linkSync(srcPath, destPath);
+          continue;
+        } catch {
+          // Cross-device or filesystem does not allow hardlinks; fall back to copy
+        }
+      }
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function linkOrCopyFileSync(srcPath: string, destPath: string, preferHardlink = true) {
+  if (!fs.existsSync(srcPath)) return;
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const sStat = fs.statSync(srcPath);
+  if (fs.existsSync(destPath)) {
+    const dStat = fs.statSync(destPath);
+    if (preferHardlink && sStat.ino === dStat.ino && sStat.dev === dStat.dev) {
+      return;
+    }
+    if (sStat.size === dStat.size && sStat.mtimeMs <= dStat.mtimeMs && !preferHardlink) {
+      return;
+    }
+    if (preferHardlink) {
+      try {
+        fs.unlinkSync(destPath);
+      } catch {
+        // fallback below
+      }
+    }
+  }
+  if (preferHardlink) {
+    try {
+      fs.linkSync(srcPath, destPath);
+      return;
+    } catch {
+      // Cross-device or filesystem does not allow hardlinks; fall back to copy
+    }
+  }
+  fs.copyFileSync(srcPath, destPath);
+}
+
+function copyRepoDataToPublicPlugin(): Plugin {
+  const syncPdfjsAssets = () => {
+    const pdfjsBase = path.resolve(__dirname, 'node_modules', 'pdfjs-dist');
+    const publicPdfjsBase = path.resolve(__dirname, 'public', 'pdfjs');
+    for (const subDir of ['cmaps', 'standard_fonts', 'wasm']) {
+      try {
+        copyDirRecursiveSync(path.join(pdfjsBase, subDir), path.join(publicPdfjsBase, subDir));
       } catch {
         // non-fatal
       }
@@ -31,8 +101,63 @@ function copyRepoDataToPublicPlugin(): Plugin {
   };
   return {
     name: 'copy-repo-data-to-public',
+    apply: 'build',
     buildStart() {
-      syncFiles();
+      syncPdfjsAssets();
+    },
+    closeBundle() {
+      const publicDir = path.resolve(__dirname, 'public');
+      const dataDir = path.resolve(__dirname, 'data');
+      const distDir = path.resolve(__dirname, 'dist');
+      const distDataDir = path.join(distDir, 'data');
+      try {
+        // Incrementally link/sync public/ into dist/ while skipping workspace-only assets/aistudio
+        copyDirRecursiveSync(publicDir, distDir, {
+          excludeSubpaths: [path.join('assets', 'aistudio')],
+          preferHardlink: true,
+        });
+
+        // Hardlink canonical repo data files directly into dist/data/ (no duplicate copy in public/data/)
+        for (const fileName of [
+          'summaries.json',
+          'pdfs.json',
+          'pdf_voice_index.json',
+          'updafa_inventory.json',
+          'sabdakosh.json',
+          'cleanup-report.json',
+        ]) {
+          try {
+            linkOrCopyFileSync(path.join(dataDir, fileName), path.join(distDataDir, fileName), true);
+          } catch {
+            // non-fatal
+          }
+        }
+        try {
+          copyDirRecursiveSync(
+            path.join(dataDir, 'summary-shards'),
+            path.join(distDataDir, 'summary-shards'),
+            { preferHardlink: true }
+          );
+        } catch {
+          // non-fatal
+        }
+        try {
+          linkOrCopyFileSync(
+            path.resolve(__dirname, 'src', 'data', 'all_rows.json'),
+            path.join(distDataDir, 'all_rows.json'),
+            true
+          );
+        } catch {
+          // non-fatal
+        }
+
+        const distDebugAssets = path.resolve(distDir, 'assets', 'aistudio');
+        if (fs.existsSync(distDebugAssets)) {
+          fs.rmSync(distDebugAssets, { recursive: true, force: true });
+        }
+      } catch {
+        // non-fatal
+      }
     },
   };
 }
@@ -40,12 +165,37 @@ function copyRepoDataToPublicPlugin(): Plugin {
 export default defineConfig(() => {
   return {
     plugins: [copyRepoDataToPublicPlugin(), react(), tailwindcss()],
+    worker: {
+      format: 'es',
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+      dedupe: ['react', 'react-dom', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'lucide-react',
+        'fuse.js',
+        'marked',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'pdfjs-dist',
+        'pdf-lib',
+        'xlsx',
+      ],
+      exclude: ['@huggingface/transformers'],
     },
     build: {
+      copyPublicDir: false,
+      emptyOutDir: false,
       rollupOptions: {
         output: {
           manualChunks(id) {
@@ -79,6 +229,7 @@ export default defineConfig(() => {
           : {
               ignored: [
                 '**/public/pdfs/**',
+                '**/public/pdfjs/**',
                 '**/public/data/**',
                 '**/data/**',
                 '**/backups/**',

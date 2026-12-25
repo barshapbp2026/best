@@ -42,6 +42,7 @@ export interface VoiceCommandRequest {
     activeRowSummary?: string;
     matchedRowSnippets?: string[];
     availableDocs?: VoiceDocHint[];
+    voiceMemory?: string;
   };
 }
 
@@ -80,7 +81,7 @@ export interface TranscribeResult {
 }
 
 const MISSING_USER_KEY_ERR =
-  'कृपया आवाज सहायक प्रयोग गर्न पहिले Google Sign-In गर्नुहोस्।';
+  'सर्भरमा Gemini AI आवाज सेवा हाल व्यस्त छ वा Key उपलब्ध छैन।';
 
 function resolveVoiceCredentials(userApiKey?: string, allowServerKey = true): {
   userKey: string;
@@ -249,11 +250,11 @@ Rules:
   };
 
   const rawText = await runVoiceWithUserKey(
-    { userApiKey, preferredVertexai, allowServerKey, modelHint: 'gemini-3.5-transcribe', timeoutMs: 26_000 },
+    { userApiKey, preferredVertexai, allowServerKey, modelHint: 'gemini-3.5-transcribe', timeoutMs: 18_000 },
     async (ai, vertexai) => {
       const baseAttempts = userApiKey
         ? getClientAttemptsForKey(userApiKey, vertexai, preferredModel).map(a => a.model)
-        : ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+        : ['gemini-3.1-flash-lite', 'gemini-4-hydrogen'];
       const sttModels = vertexai ? baseAttempts : ['gemini-3.5-transcribe', ...baseAttempts];
 
       let lastErr: any = null;
@@ -365,6 +366,33 @@ export type GeminiMaleVoiceName = (typeof ALLOWED_MALE_TTS_VOICES)[number];
 
 export type GeminiVoiceStylePreset = 'nepali_documentary';
 
+const TTS_SERVER_CACHE_MAX = 80;
+const TTS_SERVER_CACHE_TTL_MS = 30 * 60 * 1000;
+const ttsServerWavCache = new Map<string, { wav: string; ts: number }>();
+const ttsInFlightMap = new Map<string, Promise<string>>();
+
+function getCachedServerTtsWav(cacheKey: string): string | null {
+  const hit = ttsServerWavCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() - hit.ts > TTS_SERVER_CACHE_TTL_MS) {
+    ttsServerWavCache.delete(cacheKey);
+    return null;
+  }
+  // Refresh LRU order
+  ttsServerWavCache.delete(cacheKey);
+  ttsServerWavCache.set(cacheKey, hit);
+  return hit.wav;
+}
+
+function setCachedServerTtsWav(cacheKey: string, wav: string): void {
+  if (!wav) return;
+  if (ttsServerWavCache.size >= TTS_SERVER_CACHE_MAX) {
+    const oldestKey = ttsServerWavCache.keys().next().value;
+    if (oldestKey) ttsServerWavCache.delete(oldestKey);
+  }
+  ttsServerWavCache.set(cacheKey, { wav, ts: Date.now() });
+}
+
 export async function generateSpeechTtsWithGemini(
   text: string,
   options?: {
@@ -386,41 +414,58 @@ export async function generateSpeechTtsWithGemini(
 
   const detectedLang = options?.language || detectLanguageFromText(safeText);
   const voiceName: GeminiMaleVoiceName = 'Sadaltager';
+  const cacheKey = `${voiceName}::${detectedLang}::${options?.ttsModel || 'lite'}::${safeText}`;
+
+  const cachedWav = getCachedServerTtsWav(cacheKey);
+  if (cachedWav) {
+    return cachedWav;
+  }
+
+  const existingInFlight = ttsInFlightMap.get(cacheKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
 
   const defaultStyle =
     detectedLang === 'ne'
-      ? 'Warm, fluent native Nepali documentary narrator (Sadaltager); natural Kathmandu pronunciation, smooth connected phrasing without robotic pauses, crisp steady pace'
-      : 'Warm, fluent documentary narrator, natural clear pronunciation and crisp steady pace';
+      ? 'BBC Nepali documentary deep baritone male narrator; fluent Kathmandu Pahadi Nepali pronunciation with warm natural Devanagari phrasing, calm authoritative broadcast cadence, smooth pauses on commas, crisp clarity without robotic breaks'
+      : 'BBC World Service documentary deep baritone male narrator; calm authoritative British broadcast cadence, crisp natural pronunciation';
 
   const style = options?.style || defaultStyle;
-  const preferFlagshipVoiceDesign = options?.ttsModel !== 'gemini-3.8-flash-lite-tts';
+  // Default to low-latency gemini-3.8-flash-lite-tts unless flagship voice design is explicitly requested
+  const preferFlagshipVoiceDesign = options?.ttsModel === 'gemini-3.8-flash-tts';
 
-  return runVoiceWithUserKey(
+  const workPromise = runVoiceWithUserKey(
     {
       userApiKey: options?.userApiKey,
       preferredVertexai: options?.preferredVertexai,
       allowServerKey: options?.allowServerKey ?? true,
       modelHint: preferFlagshipVoiceDesign ? 'gemini-3.8-flash-tts' : 'gemini-3.8-flash-lite-tts',
-      timeoutMs: 28_000,
+      timeoutMs: 12_000,
       // speechMetadata & speechConfig require v1beta on @google/genai >= 3.0.0
       apiVersion: 'v1beta',
     },
     async ai => {
-      const ttsAttempts: { model: string; useSpeechMetadata: boolean }[] = options?.ttsModel
+      const ttsAttempts: { model: string; voice: GeminiMaleVoiceName; useSpeechMetadata: boolean }[] = options?.ttsModel
         ? [
-            { model: options.ttsModel, useSpeechMetadata: true },
-            { model: options.ttsModel, useSpeechMetadata: false },
+            { model: options.ttsModel, voice: voiceName, useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Orus', useSpeechMetadata: true },
+            { model: options.ttsModel, voice: 'Charon', useSpeechMetadata: false },
           ]
         : preferFlagshipVoiceDesign
         ? [
-            { model: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Orus', useSpeechMetadata: false },
           ]
         : [
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-tts', useSpeechMetadata: true },
-            { model: 'gemini-3.8-flash-lite-tts', useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-lite-tts', voice: voiceName, useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Orus', useSpeechMetadata: true },
+            { model: 'gemini-3.8-flash-lite-tts', voice: 'Charon', useSpeechMetadata: false },
+            { model: 'gemini-3.8-flash-tts', voice: 'Charon', useSpeechMetadata: true },
           ];
 
       let lastErr: any = null;
@@ -438,7 +483,7 @@ export async function generateSpeechTtsWithGemini(
                         speechMetadata: { style },
                       }
                     : {
-                        text: style ? `[Style: ${style}] ${safeText}` : safeText,
+                        text: safeText,
                       },
                 ],
               },
@@ -447,7 +492,7 @@ export async function generateSpeechTtsWithGemini(
               responseModalities: ['AUDIO'],
               speechConfig: {
                 voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName },
+                  prebuiltVoiceConfig: { voiceName: attempt.voice },
                 },
               },
             },
@@ -457,7 +502,9 @@ export async function generateSpeechTtsWithGemini(
           const audioPart = parts.find((p: any) => Boolean(p?.inlineData?.data));
           const base64Audio = audioPart?.inlineData?.data;
           if (base64Audio) {
-            return ensureWavAudioBase64(base64Audio, audioPart?.inlineData?.mimeType);
+            const wav = ensureWavAudioBase64(base64Audio, audioPart?.inlineData?.mimeType);
+            setCachedServerTtsWav(cacheKey, wav);
+            return wav;
           }
         } catch (err: any) {
           lastErr = err;
@@ -467,22 +514,29 @@ export async function generateSpeechTtsWithGemini(
       if (lastErr) throw lastErr;
       throw new GeminiServiceError(502, 'TTS generation returned no audio data.');
     }
-  );
+  ).finally(() => {
+    ttsInFlightMap.delete(cacheKey);
+  });
+
+  ttsInFlightMap.set(cacheKey, workPromise);
+  return workPromise;
 }
 
 const FOLDER_GUIDE = `
 Available Portal Folders & Views:
-- folder-1 (folderId "१."): १. नेपालको संबिधान र मुलुकी ऐन (Constitution 2072, Muluki Criminal/Civil Codes)
+- folder-1 (folderId "१."): १. नेपालको संबिधान र मुलुकी संहिता (Constitution 2072, Muluki Criminal/Civil Codes)
 - folder-2 (folderId "२."): २. ऐन (Land Measurement Act 2019, Land Act 2021, Land Use Act 2076, Malpot Act 2034)
 - folder-3 (folderId "३."): ३. अध्यादेश (Ordinances 2083: Land-related Ordinance 2083-06-27, Forest Ordinance 2083-06-27)
 - folder-4 (folderId "४."): ४. नियमावली (Ukhada Rules 2021, Survey Rules 2058, Land Use Rules 2079, Malpot Rules 2036)
 - folder-5 (folderId "५."): ५. निर्देशिका (Land Administration Directive 2081, Gaublock Survey Directive 2077)
-- folder-8 (folderId "८."): ८. अख्तियार दुरुपयोग अनुसन्धान आयोग (CIAA & Anti-Corruption Act 2059)
+- folder-7 (folderId "७."): ७. अदालत (Supreme Court Act 2048, Administrative Court Act 2076, Military Court Rules 2064)
+- folder-8 (folderId "८."): ८. आयोग (CIAA, Public Service, Election, NHRC & Constitutional/Statutory Commissions Acts & Rules)
 - folder-9 (folderId "९."): ९. भुमि समस्या समाधान समिति (Land Commission Formation Order, Land Distribution Procedure 2083, Lagat Directive, Identification Standards, Pending Work Procedure)
-- folder-10 (folderId "१०."): १०. कानुनी संगालो (Historical Commission Orders)
+- folder-10 (folderId "१०."): १०. कानुनी संगालो (Commission Orders, Legal Compendium, Bhumi Sabdakosh, Brihat Sabdakosh)
 - folder-11 (folderId "११."): ११. जोड्नु पर्ने कानुन (Unified Complementary Land & Purja Laws + AI Synthesis)
 - folder-12 (folderId "१२."): १२. मालपोत नापी सम्बन्धि ऐन नियम निर्देशिका कार्यविधि
 - folder-13 (folderId "१३."): १३. जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया (Step-by-step Lalpurja workflow, Anusuchi-11 20-point checklist, Cross-law precedence, Schedule Matrix)
+- folder-14 (folderId "१४."): १४. हालसाविक गर्ने प्रक्रिया (Amin/Surveyor Halsabik guide, Anusuchi-56/55/46 application builder, 5-layer record reconciliation, Non-conflicting statutory rules, Area converter)
 - all: मास्टर तालिका (All 10-column rows table)
 - md-sync: MD + PDF सिंक (Markdown & PDF Synchronized Dual View)
 - compare: तुलना दृश्य (Side-by-side comparison)
@@ -584,6 +638,7 @@ Active Screen Context:
 - Active Page: ${ctx.page || ctx.mdSyncPage || '1'}
 - Active Section/Row Label: ${ctx.sectionLabel || 'None'}
 ${ctx.activeRowSummary ? `- Active Row/Dafa/Anusuchi Summary: ${ctx.activeRowSummary.slice(0, 1200)}` : ''}
+${ctx.voiceMemory ? `\nPersistent User Voice Memory (previous turns & user preferences):\n${ctx.voiceMemory.slice(0, 1200)}\n` : ''}
 ${Array.isArray(ctx.matchedRowSnippets) && ctx.matchedRowSnippets.length > 0 ? `- Portal Search Snippets Relevant to Query:\n${ctx.matchedRowSnippets.slice(0, 6).join('\n')}` : ''}
 ${activePdfTextSnippet ? `\nExtracted Text of Currently Open PDF Page (${openPageNum}):\n"""\n${activePdfTextSnippet}\n"""\n` : ''}
 
@@ -593,7 +648,7 @@ Portal PDF Documents Index:
 ${docsSummaryList || '(No document list provided)'}
 
 Determine the user's intent carefully:
-1. "open_folder": User asks to go to a folder/tab (e.g., "folder 13 khol", "गो टु फोल्डर ३", "open constitution folder", "मास्टर तालिकामा जाऔँ", "open compare view", "MD sync खोल", "PDF थप्ने ठाउँ खोल"). Set params.folderTabId to one of ['folder-1','folder-2','folder-3','folder-4','folder-5','folder-8','folder-9','folder-10','folder-11','folder-12','folder-13','all','md-sync','compare','upload'].
+1. "open_folder": User asks to go to a folder/tab (e.g., "folder 13 khol", "folder 14 khol", "गो टु फोल्डर ३", "open constitution folder", "मास्टर तालिकामा जाऔँ", "open compare view", "MD sync खोल", "PDF थप्ने ठाउँ खोल"). Set params.folderTabId to one of ['folder-1','folder-2','folder-3','folder-4','folder-5','folder-7','folder-8','folder-9','folder-10','folder-11','folder-12','folder-13','folder-14','all','md-sync','compare','upload'].
 2. "open_pdf": User wants to open a specific PDF (e.g., "संविधान PDF खोल", "Open Malpot Act", "लगत निर्देशिका पृष्ठ ३६ खोल"). Set params.pdfQuery to the closest matching filename keyword from the index and optional params.page.
 3. "read_pdf": User wants the assistant to read aloud the currently open PDF page OR a named PDF/page (e.g., "यो PDF पढेर सुनाऊ", "Read this PDF page", "पेज ५ पढ्नुहोस्", "अध्यादेश पढ").
    - If activePdfTextSnippet or activeRowSummary is available for the currently open PDF and user wants current page read aloud, write a smooth, natural, easy-to-listen spoken version of the extracted page text in "spokenReply" (~3-6 crisp sentences / under 1200 chars so TTS reads it cleanly!). Also provide full clean readable text in "displayText".
@@ -601,7 +656,7 @@ Determine the user's intent carefully:
 4. "search_dafa": User asks to find or search any section/dhara/dafa/anusuchi/topic (e.g., "संविधान धारा २५ खोज", "Search section 52 kha of Land Act", "अनुसूची ११ खोज", "नागरिकता सम्बन्धी दफा खोज", "दफा ७ के हो देखाऊ"). Set params.sectionQuery to a clean search query suitable for the portal's QuickFinder search bar, and optional params.pdfQuery.
 5. "open_summary": User asks for an AI PDF summary modal (e.g., "यो PDF को सारांश बनाऊ", "Summarize Constitution"). Set optional params.pdfQuery if they named a PDF.
 6. "explain_current": User asks what the current screen/PDF/section/anusuchi means (e.g., "यो भनेको के हो?", "What does this mean?", "यसलाई सरल भाषामा बुझाइदेऊ"). Use activePdfTextSnippet, activeRowSummary, and activeContext to give a clear, accurate explanation!
-7. "ask_question": General Nepali or English legal question (e.g., "अव्यस्थित बसोबासीलाई कति दस्तुर लाग्छ?", "What is the 2066 cutoff date for Lalpurja?", "भूमिहीन दलितको अधिकार के छ?"). Provide a clear, accurate answer in "spokenReply" (concise, fluent for voice TTS) and "displayText" (detailed, well-formatted).
+7. "ask_question": General Nepali or English legal question (e.g., "अव्यस्थित बसोबासीलाई कति दस्तुर लाग्छ?", "तायल चेकको व्यवस्था कहाँ छ?", "What is the 2066 cutoff date for Lalpurja?"). Provide a clear, accurate answer in "spokenReply" (concise, fluent for voice TTS) and "displayText" (detailed, well-formatted).
 8. "close_viewer": User says "close", "बन्द गर", "close PDF", "मोडल बन्द गर".
 
 Language & Nepali Legal Voice Reading Rules:
@@ -611,8 +666,10 @@ Language & Nepali Legal Voice Reading Rules:
 - CRITICAL FOR "spokenReply":
   1) If the source document is the Constitution (नेपालको संविधान), ALWAYS address its sections as "धारा" (e.g., "धारा १ मा यस्तो लेखिएको छ..."), NEVER "दफा", and treat 1.1 / १.१ as "धारा १".
   2) For ALL other Acts/Rules/Ordinances/Directives/PDFs, ALWAYS address sections as "दफा" (e.g., "दफा १ मा यस्तो लेखिएको छ..."), and treat 1.1 / १.१ as "दफा १".
-  3) When explaining or summarizing any section/दफा/धारा, include ALL saved उपदफा / उपधारा summaries provided in the context, not just one short sentence.
-  4) NEVER include ".pdf" extensions, "(पृ. X)", or dates/years attached after PDF titles (like "२०७२-०६-०३", "२०८३-०६-२७", "२०७६-१०-२८") inside "spokenReply".`;
+  3) When explaining or summarizing any section/दफा/धारा, include ALL saved उपदफा / उपधारा summaries provided in the context, once each without repeating them.
+  4) NEVER include ".pdf" extensions, "(पृ. X)", or dates/years attached after PDF titles (like "२०७२-०६-०३", "२०८३-०६-२७", "२०७६-१०-२८") inside "spokenReply".
+  5) NEVER repeat the same धारा, उपधारा, दफा, or उपदफा twice in "spokenReply" or "displayText"—state the section heading once and read each उपधारा / उपदफा only once.
+  6) MULTI-DOCUMENT & FOLDER 10/11/12 RULE: Folder 10, 11, and 12 contain linked/combined copies of laws from primary folders. NEVER treat a duplicate copy in Folder 10/11/12 as a separate document or repeat it. When a legal provision/topic genuinely appears in 2 or 3 (or more) DISTINCT documents in the snippets, explicitly state how many documents contain it (e.g. "यो व्यवस्था मुख्यतया २ वटा दस्तावेजमा उल्लेख छ: पहिलो, ... को दफा ... र अनुसूची ... मा; दोस्रो, ... को दफा ... मा"), give a short 1-2 sentence summary of each document's provision, and prioritize recent ordinances/amendments first.`;
 
   const executeParse = async (
     ai: GoogleGenAI,
@@ -681,7 +738,7 @@ Language & Nepali Legal Voice Reading Rules:
   }
 
   if (!parsed && canUseServer) {
-    for (const model of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite']) {
+    for (const model of ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']) {
       try {
         parsed = await runWithGeminiKeyFailover(
           ai =>
@@ -691,7 +748,7 @@ Language & Nepali Legal Voice Reading Rules:
               model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW
             ),
           model,
-          { timeoutMs: 18_000, budgetMs: 30_000 }
+          { timeoutMs: 14_000, budgetMs: 24_000 }
         );
         break;
       } catch (err: any) {

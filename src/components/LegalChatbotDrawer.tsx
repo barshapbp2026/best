@@ -30,7 +30,7 @@ import {
   Loader2,
   Smartphone,
 } from 'lucide-react';
-import { marked } from 'marked';
+import { isSafeExternalHttpUrl, renderSafeLegalMarkdown } from '../utils/safeHtml';
 import type {
   ChatTaskMode,
   DocumentSummary,
@@ -43,19 +43,33 @@ import type {
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 import {
+  diagnoseMicBlockReason,
+  getPreferredCleanBrowserLaunchTarget,
   hasGrantedMicPermission,
+  isEmbeddedBlockedIframeSync,
+  isMicBlockedOrDeniedSync,
+  isMicrophonePolicyBlockedSync,
+  markMicPermissionDenied,
   markMicPermissionGranted,
+  openStandaloneBrowserForMicSync,
+  shouldLaunchCleanBrowserSync,
   subscribeMicPermissionState,
+  triggerInstantMicPermissionPrompt,
+  type MicBlockReason,
 } from '../utils/micPermission';
 import {
+  LOCKED_GEMINI_VOICE_NAME,
   useVoiceLanguagePreference,
   useVoiceReplyPreference,
 } from '../utils/voicePreferences';
 import {
+  getCachedClientTtsAudio,
+  getCachedClientTtsAudioAsync,
   pickSupportedRecorderMime,
   playTtsWavBase64AndWait,
+  setCachedClientTtsAudio,
   speakWithBrowserFallback,
-  splitSpeechChunks,
+  splitSpeechChunksProgressive,
   stopAllVoicePlayback,
   stripMarkdownForSpeech,
   unlockVoiceAudioPlayback,
@@ -69,6 +83,8 @@ import {
 } from '../utils/localVoiceAssistant';
 import { FontSizeControls } from './FontSizeControls';
 import { FontSizeScope } from '../context/FontSizeContext';
+import { VoiceSpeedLockControls } from './VoiceSpeedLockControls';
+import { MicPermissionPromptModal } from './MicPermissionPromptModal';
 
 export interface ActiveChatContext {
   pdfName?: string;
@@ -144,12 +160,7 @@ const SEARCH_PRESET_QUERIES = [
 ];
 
 function renderSafeMarkdownHtml(markdownText: string): string {
-  const escaped = String(markdownText || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-  const html = marked.parse(escaped, { async: false, breaks: true, gfm: true }) as string;
-  return html.replace(/<a\s+href=/gi, '<a target="_blank" rel="noopener noreferrer" href=');
+  return renderSafeLegalMarkdown(markdownText, { openLinksInNewTab: true });
 }
 
 export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
@@ -178,7 +189,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
   } = useUserGeminiKeySession();
   const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
-  const [showKeyPanel, setShowKeyPanel] = useState<boolean>(() => !isAdminOrOwner && !hasPersonalKey);
+  const [showKeyPanel, setShowKeyPanel] = useState<boolean>(false);
   const [apiKeyInput, setApiKeyInput] = useState<string>('');
   const [showApiKeyText, setShowApiKeyText] = useState<boolean>(false);
   const [apiKeyFeedback, setApiKeyFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -198,8 +209,15 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
   const [chatInput, setChatInput] = useState<string>('');
   const [chatLoading, setChatLoading] = useState<boolean>(false);
   const [chatError, setChatError] = useState<string>('');
+  const [chatNotice, setChatNotice] = useState<string>('');
   const [isChatMicPermissionError, setIsChatMicPermissionError] = useState<boolean>(false);
   const [chatMicBlockedPermanent, setChatMicBlockedPermanent] = useState<boolean>(false);
+  const [chatMicPromptReason, setChatMicPromptReason] = useState<
+    Exclude<MicBlockReason, 'granted'> | null
+  >(null);
+  const [chatMicPromptNoPopup, setChatMicPromptNoPopup] = useState<boolean>(false);
+  const [chatMicPromptAutoOpened, setChatMicPromptAutoOpened] = useState<boolean>(false);
+  const [chatMicPromptRequesting, setChatMicPromptRequesting] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string>('');
 
   const [preferredVoiceLang] = useVoiceLanguagePreference();
@@ -241,6 +259,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
   } | null>(null);
 
   const threadEndRef = useRef<HTMLDivElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
   const lastSeedIdRef = useRef<string>('');
   const micRecorderRef = useRef<MediaRecorder | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
@@ -272,10 +291,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
     if (initialSearchQuery) {
       setSearchQuery(initialSearchQuery);
     }
-    if (!isAdminOrOwner && !hasPersonalKey) {
-      setShowKeyPanel(true);
-    }
-  }, [isOpen, initialTab, initialSearchQuery, isAdminOrOwner, hasPersonalKey]);
+  }, [isOpen, initialTab, initialSearchQuery]);
 
   useEffect(() => {
     if (!isOpen || !voiceTurnSeed || voiceTurnSeed.id === lastSeedIdRef.current) return;
@@ -369,12 +385,41 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
       return;
     }
 
-    const selectedVoiceName = 'Sadaltager' as const;
+    // Unconditionally use free authentic Nepali Male Pahadi BBC documentary voice for Nepali speech or zero-key mode
+    const useFreeMaleNeuralTts = lang === 'ne' || !userApiKey;
+    const selectedVoiceName = useFreeMaleNeuralTts ? 'FREE_SAGAR' : LOCKED_GEMINI_VOICE_NAME;
 
-    const chunks = splitSpeechChunks(cleanText, 2400, 6);
+    const chunks = splitSpeechChunksProgressive(cleanText, 110, 750, 12);
+    const makeTtsCacheKey = (chunkText: string) => `${selectedVoiceName}::${lang}::${chunkText}`;
     const fetchChunkAudio = async (chunkText: string) => {
+      const cKey = makeTtsCacheKey(chunkText);
+      const cachedHit = await getCachedClientTtsAudioAsync(cKey);
+      if (cachedHit) {
+        return {
+          ok: true,
+          status: 200,
+          data: { success: true, audioBase64: cachedHit },
+        };
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return { ok: false, status: 0, data: null };
+      }
+      if (useFreeMaleNeuralTts) {
+        const resp = await safeFetchJson('/api/free-tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: chunkText,
+            language: lang,
+          }),
+        });
+        if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
+          setCachedClientTtsAudio(cKey, String(resp.data.audioBase64));
+        }
+        return resp;
+      }
       const authHeaders = await getFirebaseAuthHeaders();
-      return safeFetchJson('/api/gemini/tts', {
+      const resp = await safeFetchJson('/api/gemini/tts', {
         method: 'POST',
         headers: authHeaders,
         body: JSON.stringify({
@@ -382,10 +427,15 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
           language: lang,
           voiceName: selectedVoiceName,
           voiceStyle,
+          ttsModel: 'gemini-3.8-flash-lite-tts',
           preferredVertexai: verifiedMeta.vertexai,
           ...(userApiKey ? { userApiKey } : {}),
         }),
       });
+      if (resp.ok && resp.data?.success && resp.data?.audioBase64) {
+        setCachedClientTtsAudio(cKey, String(resp.data.audioBase64));
+      }
+      return resp;
     };
 
     setTtsLoadingId(msgId);
@@ -504,6 +554,19 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
 
     try {
       if (!canUseGeminiAi) {
+        if (enableSearchInChat) {
+          setMessages(prev => prev.filter(m => m.id !== userMsg.id));
+          if (!overrideText) setChatInput(text);
+          setShowKeyPanel(true);
+          setApiKeyFeedback({
+            type: 'err',
+            text: 'बाह्य इन्टरनेट (Google Search) सहित उत्तर पाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+          });
+          setChatError(
+            'बाह्य इन्टरनेट (Google Search) चलाउन माथि आफ्नो व्यक्तिगत Gemini API Key सेभ गर्नुहोस्। (अथवा टिक हटाएर निःशुल्क स्थानीय मोडमा सोध्नुहोस्।)'
+          );
+          return;
+        }
         await runLocalAnswer(false);
         return;
       }
@@ -621,19 +684,34 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
     setIsMicRecording(true);
   };
 
+  const focusChatInputFallback = (noticeText?: string) => {
+    setIsMicRecording(false);
+    setIsChatMicPermissionError(false);
+    setChatMicBlockedPermanent(false);
+    setChatError('');
+    setChatNotice(
+      noticeText ||
+        'माइक अनुमति बिना नै तल प्रश्न टाइप गरी पठाउनुहोस् — पुरुष आवाजमै उत्तर सुनाइनेछ।'
+    );
+    window.setTimeout(() => chatInputRef.current?.focus(), 20);
+  };
+
   const startChatZeroKeyRecognition = () => {
     if (!isBrowserSpeechRecognitionSupported()) {
-      setIsChatMicPermissionError(false);
-      setChatError(
-        'यो ब्राउजरमा सिधा आवाज पहिचान समर्थित छैन। कृपया तल प्रश्न टाइप गरी पठाउनुहोस् — उत्तर आवाजमै सुनाइनेछ।'
-      );
+      focusChatInputFallback('यो ब्राउजरमा आवाज पहिचान समर्थित छैन। तल प्रश्न टाइप गर्नुहोस्।');
       return;
     }
     setChatError('');
+    setChatNotice('');
     setIsChatMicPermissionError(false);
+    setChatMicPromptReason(null);
     setIsMicRecording(true);
     speechSessionRef.current = startBrowserSpeechRecognition({
       preferredLang: preferredVoiceLang,
+      silenceHoldMs: 1500,
+      onStart: () => {
+        markMicPermissionGranted();
+      },
       onInterim: preview => {
         setChatInput(preview);
       },
@@ -646,26 +724,38 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
       onError: errMsg => {
         speechSessionRef.current = null;
         setIsMicRecording(false);
-        const isPerm = /Microphone Permission|माइक्रोफोन अनुमति|not-allowed/i.test(errMsg);
-        setIsChatMicPermissionError(isPerm);
-        setChatError(errMsg);
+        if (/Microphone Permission|माइक्रोफोन अनुमति|not-allowed|service-not-allowed|permission-denied/i.test(errMsg)) {
+          markMicPermissionDenied();
+          setIsChatMicPermissionError(true);
+          void diagnoseMicBlockReason({ isSpeechError: true, noPopupShown: true }).then(reason => {
+            setChatMicBlockedPermanent(
+              reason === 'browser_denied' ||
+                reason === 'iframe_blocked' ||
+                reason === 'inapp_webview'
+            );
+            setChatMicPromptNoPopup(true);
+            setChatMicPromptAutoOpened(false);
+            setChatMicPromptReason(reason === 'granted' ? 'browser_denied' : reason);
+          });
+          return;
+        }
+        if (/audio-capture|उपलब्ध छैन|माइक्रोफोन भेटिएन/i.test(errMsg)) {
+          focusChatInputFallback(errMsg);
+          return;
+        }
+        setIsChatMicPermissionError(false);
+        setChatError('');
+        setChatNotice(errMsg || 'तल प्रश्न टाइप गरी पठाउनुहोस् — नेपाली आवाजमै उत्तर सुनाइनेछ।');
+        window.setTimeout(() => chatInputRef.current?.focus(), 20);
       },
     });
   };
 
   const handleChatMicFailure = async (err: any) => {
     const errName = String(err?.name || '');
-    const isPerm =
-      errName === 'NotAllowedError' ||
-      errName === 'PermissionDeniedError' ||
-      errName === 'SecurityError' ||
-      errName === '' ||
-      /permission|denied|allowed/i.test(String(err?.message || ''));
 
     if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
-      setIsChatMicPermissionError(false);
-      setChatMicBlockedPermanent(false);
-      setChatError('यस डिभाइसमा माइक्रोफोन भेटिएन। कृपया तल प्रश्न टाइप गरी पठाउनुहोस्।');
+      focusChatInputFallback();
       return;
     }
 
@@ -677,45 +767,27 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
       // ignore
     }
 
-    setIsChatMicPermissionError(isPerm);
-    setChatMicBlockedPermanent(permState === 'denied' || isPerm);
-    setChatError('माइक्रोफोन अनुमति (Microphone Permission) दिनुहोस्।');
-  };
-
-  const handleRequestChatMicPermissionClick = async () => {
-    unlockVoiceAudioPlayback();
-    setChatError('');
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      if (!canUseGeminiAi && isBrowserSpeechRecognitionSupported()) {
-        startChatZeroKeyRecognition();
-        return;
-      }
+    if (permState !== 'denied' && errName !== 'NotAllowedError' && errName !== 'PermissionDeniedError' && errName !== 'SecurityError' && isBrowserSpeechRecognitionSupported()) {
       setIsChatMicPermissionError(false);
-      setChatError('यस ब्राउजरमा माइक्रोफोन समर्थित छैन।');
+      setChatMicBlockedPermanent(false);
+      startChatZeroKeyRecognition();
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      markMicPermissionGranted();
-      setIsChatMicPermissionError(false);
-      setChatMicBlockedPermanent(false);
-      if (!canUseGeminiAi) {
-        stream.getTracks().forEach(t => t.stop());
-        startChatZeroKeyRecognition();
-        return;
-      }
-      startChatGeminiRecordingWithStream(stream);
-    } catch (err: any) {
-      await handleChatMicFailure(err);
-    }
+    const reason = await diagnoseMicBlockReason({ errName, noPopupShown: true });
+    setIsChatMicPermissionError(true);
+    setChatMicBlockedPermanent(
+      reason === 'browser_denied' || reason === 'iframe_blocked' || reason === 'inapp_webview'
+    );
+    setChatMicPromptNoPopup(true);
+    setChatMicPromptAutoOpened(false);
+    setChatMicPromptReason(reason === 'granted' ? 'browser_denied' : reason);
   };
 
   const handleToggleMicInput = async () => {
-    unlockVoiceAudioPlayback();
-    stopSpeaking();
-
     if (isMicRecording) {
+      unlockVoiceAudioPlayback();
+      stopSpeaking();
       if (speechSessionRef.current) {
         speechSessionRef.current.stop();
         speechSessionRef.current = null;
@@ -731,44 +803,168 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
 
     if (isMicTranscribing || chatLoading) return;
 
+    // If an enclosing iframe, Permissions-Policy, or in-app WebView blocks the mic popup,
+    // immediately open a clean standalone browser tab synchronously inside this user tap
+    // while keeping the chat/voice command input fully usable.
+    if (shouldLaunchCleanBrowserSync()) {
+      const launched = openStandaloneBrowserForMicSync();
+      const blockedReason: Exclude<MicBlockReason, 'granted'> =
+        isEmbeddedBlockedIframeSync() || isMicrophonePolicyBlockedSync()
+          ? 'iframe_blocked'
+          : 'inapp_webview';
+      setIsChatMicPermissionError(true);
+      setChatMicBlockedPermanent(true);
+      setChatMicPromptNoPopup(true);
+      setChatMicPromptAutoOpened(launched);
+      setChatMicPromptReason(blockedReason);
+      return;
+    }
+
+    // Hardcoded: fire getUserMedia({ audio: true }) synchronously as the very first action
+    // inside the mic button click handler (0ms delay, before any await, audio unlock, or setState).
+    const tapStartedAt = Date.now();
+    const permissionPromise = triggerInstantMicPermissionPrompt();
+
+    unlockVoiceAudioPlayback();
+    stopSpeaking();
+
     setIsChatMicPermissionError(false);
     setChatMicBlockedPermanent(false);
+    setChatMicPromptReason(null);
+    setChatMicPromptNoPopup(false);
+    setChatMicPromptAutoOpened(false);
+    setChatNotice('');
+    setChatError('');
 
-    // Zero-API-Key Mode: use browser-native SpeechRecognition directly on user's mobile!
-    if (!canUseGeminiAi) {
-      markMicPermissionGranted();
-      startChatZeroKeyRecognition();
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setChatError('यस ब्राउजरमा माइक्रोफोन समर्थित छैन।');
-      return;
-    }
-
+    let stream: MediaStream | null = null;
     try {
-      setChatError('');
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        });
-      } catch (innerErr: any) {
-        if (innerErr?.name === 'OverconstrainedError' || innerErr?.name === 'TypeError') {
-          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        } else {
-          throw innerErr;
-        }
-      }
+      stream = await permissionPromise;
       markMicPermissionGranted();
-      startChatGeminiRecordingWithStream(stream);
     } catch (err: any) {
-      await handleChatMicFailure(err);
+      const errName = String(err?.name || '');
+      const noPopupShown = Date.now() - tapStartedAt < 350;
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        errName === 'SecurityError'
+      ) {
+        markMicPermissionDenied();
+        setIsChatMicPermissionError(true);
+        const launched = openStandaloneBrowserForMicSync();
+        const reason = await diagnoseMicBlockReason({ errName, noPopupShown });
+        setChatMicBlockedPermanent(
+          reason === 'browser_denied' ||
+            reason === 'iframe_blocked' ||
+            reason === 'inapp_webview'
+        );
+        setChatMicPromptNoPopup(noPopupShown);
+        setChatMicPromptAutoOpened(launched);
+        setChatMicPromptReason(reason === 'granted' ? 'browser_denied' : reason);
+        return;
+      }
+      if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        focusChatInputFallback('उपकरणमा माइक्रोफोन भेटिएन। तल प्रश्न टाइप गर्नुहोस्।');
+        return;
+      }
+      if (!userApiKey && isBrowserSpeechRecognitionSupported()) {
+        startChatZeroKeyRecognition();
+        return;
+      }
+      if (errName === 'NotSupportedError') {
+        setIsChatMicPermissionError(true);
+        setChatMicPromptReason('unsupported');
+        return;
+      }
+    }
+
+    // Zero-key mode: when user does not have a personal Gemini key,
+    // use browser speech recognition (0 key cost)
+    if (!userApiKey) {
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+      }
+      if (isBrowserSpeechRecognitionSupported()) {
+        startChatZeroKeyRecognition();
+      } else if (stream) {
+        startChatGeminiRecordingWithStream(stream);
+      } else {
+        focusChatInputFallback();
+      }
+      return;
+    }
+
+    // With user's personal Gemini API key:
+    if (stream) {
+      startChatGeminiRecordingWithStream(stream);
+    } else if (isBrowserSpeechRecognitionSupported()) {
+      startChatZeroKeyRecognition();
+    } else {
+      focusChatInputFallback();
+    }
+  };
+
+  const handleRequestChatMicFromModal = async () => {
+    if (shouldLaunchCleanBrowserSync()) {
+      const launched = openStandaloneBrowserForMicSync();
+      setChatMicPromptAutoOpened(launched);
+      setChatMicPromptNoPopup(true);
+      setChatMicPromptReason(
+        isEmbeddedBlockedIframeSync() || isMicrophonePolicyBlockedSync()
+          ? 'iframe_blocked'
+          : 'inapp_webview'
+      );
+      return;
+    }
+
+    const tapStartedAt = Date.now();
+    const permissionPromise = triggerInstantMicPermissionPrompt();
+    setChatMicPromptRequesting(true);
+    let stream: MediaStream | null = null;
+    try {
+      stream = await permissionPromise;
+      markMicPermissionGranted();
+      setIsChatMicPermissionError(false);
+      setChatMicBlockedPermanent(false);
+      setChatMicPromptReason(null);
+      setChatMicPromptNoPopup(false);
+      setChatMicPromptAutoOpened(false);
+      if (!userApiKey) {
+        stream.getTracks().forEach(t => t.stop());
+        if (isBrowserSpeechRecognitionSupported()) {
+          startChatZeroKeyRecognition();
+        }
+      } else {
+        startChatGeminiRecordingWithStream(stream);
+      }
+    } catch (err: any) {
+      const errName = String(err?.name || '');
+      const noPopupShown = Date.now() - tapStartedAt < 350;
+      if (
+        errName === 'NotAllowedError' ||
+        errName === 'PermissionDeniedError' ||
+        errName === 'SecurityError'
+      ) {
+        const reason = await diagnoseMicBlockReason({ errName, noPopupShown });
+        setChatMicBlockedPermanent(
+          reason === 'browser_denied' ||
+            reason === 'iframe_blocked' ||
+            reason === 'inapp_webview'
+        );
+        setChatMicPromptNoPopup(noPopupShown);
+        setChatMicPromptAutoOpened(false);
+        setChatMicPromptReason(reason === 'granted' ? 'browser_denied' : reason);
+      } else if (isBrowserSpeechRecognitionSupported()) {
+        setChatMicPromptReason(null);
+        startChatZeroKeyRecognition();
+      }
+    } finally {
+      setChatMicPromptRequesting(false);
     }
   };
 
   const handleClearChat = () => {
     setChatError('');
+    setChatNotice('');
     setMessages([
       {
         id: 'welcome',
@@ -787,31 +983,21 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
     if (!q || searchLoading) return;
     if (overrideQuery) setSearchQuery(overrideQuery);
 
+    if (!canUseGeminiAi) {
+      setShowKeyPanel(true);
+      setApiKeyFeedback({
+        type: 'err',
+        text: 'बाह्य इन्टरनेट (Google Search) चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+      });
+      setSearchError(
+        'बाह्य इन्टरनेट (Google Search) खोज चलाउन पहिले माथि आफ्नो व्यक्तिगत Gemini API Key सेभ गर्नुहोस्।'
+      );
+      return;
+    }
+
     setSearchError('');
     setSearchLoading(true);
     try {
-      if (!canUseGeminiAi) {
-        const localRes = await answerLocalLegalQuestion({
-          question: q,
-          kb: {
-            allRows,
-            documents,
-            cachedDafaMap: cachedDafaMap || new Map(),
-            cachedPdfSummaries,
-            activeContext: activeContext || undefined,
-          },
-        });
-        setSearchResult({
-          query: q,
-          answer: `${localRes.reply}\n\n*(नोट: बाह्य लाइभ Google Search वेब खोज Admin/Owner वा व्यक्तिगत Gemini Key बाट मात्र चल्छ; हाल पोर्टलको स्थानीय कानुनी डेटाबेसबाट खोज परिणाम देखाइएको छ।)*`,
-          modelUsed: 'स्थानीय-खोज (API Key बिना)',
-          usedFallback: false,
-          groundingSources: [],
-          searchQueries: [],
-        });
-        return;
-      }
-
       const authHeaders = await getFirebaseAuthHeaders();
       const { ok, data } = await safeFetchJson('/api/gemini/search-grounding', {
         method: 'POST',
@@ -941,20 +1127,42 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
         <div className="px-4 sm:px-5 py-2 bg-slate-50 border-b border-slate-200 space-y-2 text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             {canUseGeminiAi ? (
-              <span className="inline-flex items-center gap-1.5 text-emerald-700 font-bold truncate">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">
-                  {currentUser?.email ? `${currentUser.email} · ` : ''}
-                  {isAdminOrOwner
-                    ? 'Admin/Owner Gemini AI मोड सक्रिय'
-                    : `तपाईंको व्यक्तिगत Gemini Key सक्रिय (${keyHint || 'सक्रिय'}) — Voice र Chat यही Key बाट चल्छ`}
+              <div className="inline-flex flex-wrap items-center gap-1.5 min-w-0">
+                <span className="inline-flex items-center gap-1.5 text-emerald-700 font-bold truncate min-w-0">
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    {currentUser?.email ? `${currentUser.email} · ` : ''}
+                    {isAdminOrOwner
+                      ? 'Admin/Owner Gemini AI मोड सक्रिय'
+                      : `तपाईंको व्यक्तिगत Gemini Key सक्रिय (${keyHint || 'सक्रिय'})`}
+                  </span>
                 </span>
-              </span>
+                {!isAdminOrOwner && hasPersonalKey && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await clearPersonalApiKey();
+                      setApiKeyInput('');
+                      setShowKeyPanel(true);
+                      setApiKeyFeedback(
+                        res.ok
+                          ? { type: 'ok', text: res.message || 'व्यक्तिगत Gemini Key हटाइयो। अब नयाँ Key राख्नुहोस्।' }
+                          : { type: 'err', text: res.message || 'Gemini Key हटाउन सकिएन।' }
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold text-[11px] cursor-pointer shrink-0"
+                    title="Gemini Key हटाउनुहोस् र नयाँ राख्नुहोस्"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Del</span>
+                  </button>
+                )}
+              </div>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-emerald-800 font-bold truncate">
                 <Smartphone className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                 <span className="truncate">
-                  निःशुल्क मोबाइल आवाज मोड सक्रिय (API Key बिना सिधै बोल्नुहोस् र सुन्नुहोस्)
+                  निःशुल्क स्थानीय र आवाज मोड सक्रिय (Gemini Key बिना — बाह्य इन्टरनेटका लागि Key राख्नुहोस्)
                 </span>
               </span>
             )}
@@ -985,7 +1193,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
           {!isAdminOrOwner && showKeyPanel && (
             <div className="rounded-xl bg-white border border-indigo-200 p-3 space-y-2.5 shadow-2xs">
               <p className="text-[11px] text-slate-700 leading-relaxed">
-                आफ्नै Gemini Key बाट Voice Chat चलाउन{' '}
+                बाह्य इन्टरनेट (Google Search) वा व्यक्तिगत Gemini AI चलाउन{' '}
                 <a
                   href="https://aistudio.google.com/api-keys"
                   target="_blank"
@@ -995,7 +1203,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                   <span>यहाँ</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>{' '}
-                गई Create Key गरेर Copy गरी तल Paste गर्नुहोस्। (Key नराखेमा निःशुल्क मोबाइल आवाज मोड स्वतः चल्नेछ।)
+                गई Create Key गरेर Copy गरी तल Paste गर्नुहोस्। (Key नराखेमा निःशुल्क मोबाइल आवाज र स्थानीय खोज चल्नेछ।)
               </p>
 
               <form
@@ -1044,17 +1252,25 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await clearPersonalApiKey();
+                        const res = await clearPersonalApiKey();
                         setApiKeyInput('');
-                        setApiKeyFeedback({
-                          type: 'ok',
-                          text: 'व्यक्तिगत Gemini Key हटाइयो। अब निःशुल्क मोबाइल आवाज मोड सक्रिय छ।',
-                        });
+                        setApiKeyFeedback(
+                          res.ok
+                            ? {
+                                type: 'ok',
+                                text: res.message || 'व्यक्तिगत Gemini Key हटाइयो। अब नयाँ Key राख्नुहोस्।',
+                              }
+                            : {
+                                type: 'err',
+                                text: res.message || 'Gemini Key हटाउन सकिएन।',
+                              }
+                        );
                       }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-700 hover:bg-rose-50 font-semibold text-xs cursor-pointer shrink-0"
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs cursor-pointer shrink-0"
+                      title="Gemini Key हटाउनुहोस् र नयाँ राख्नुहोस्"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>हटाउनुहोस्</span>
+                      <span>Del</span>
                     </button>
                   )}
                 </div>
@@ -1133,11 +1349,24 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                   <span>{voiceReplyEnabled ? 'आवाजमा जवाफ ON' : 'आवाजमा जवाफ OFF'}</span>
                 </button>
 
+                <VoiceSpeedLockControls variant="light" compact />
+
                 <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-900 font-bold cursor-pointer">
                   <input
                     type="checkbox"
                     checked={enableSearchInChat}
-                    onChange={e => setEnableSearchInChat(e.target.checked)}
+                    onChange={e => {
+                      const checked = e.target.checked;
+                      setEnableSearchInChat(checked);
+                      setChatError('');
+                      if (checked && !canUseGeminiAi) {
+                        setShowKeyPanel(true);
+                        setApiKeyFeedback({
+                          type: 'err',
+                          text: 'बाह्य इन्टरनेट (Google Search) चलाउन कृपया आफ्नै व्यक्तिगत Gemini API Key राख्नुहोस्।',
+                        });
+                      }
+                    }}
                     className="rounded text-emerald-600"
                   />
                   <Globe className="w-3 h-3 text-emerald-700" />
@@ -1197,7 +1426,9 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                                 <span>Google Search बाट प्रमाणित स्रोतहरू:</span>
                               </div>
                               <div className="flex flex-wrap gap-1.5">
-                                {msg.groundingSources.map((src, idx) => (
+                                {msg.groundingSources
+                                  .filter(src => isSafeExternalHttpUrl(src.uri))
+                                  .map((src, idx) => (
                                   <a
                                     key={`${src.uri}_${idx}`}
                                     href={src.uri}
@@ -1323,42 +1554,55 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
               )}
 
               {chatError && (
-                isChatMicPermissionError && !micGrantedPersistent ? (
-                  <div className="space-y-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void handleRequestChatMicPermissionClick()}
-                      className="w-full text-left rounded-xl border border-rose-500 bg-rose-600 hover:bg-rose-500 p-3 text-xs text-white font-bold flex items-center justify-between gap-2 shadow-sm cursor-pointer transition-colors"
-                    >
-                      <span className="inline-flex items-center gap-2 min-w-0">
-                        <Mic className="w-4 h-4 shrink-0 animate-pulse" />
-                        <span>{chatError}</span>
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-white/20 text-[10px] font-extrabold shrink-0">
-                        ट्याप गर्नुहोस्
-                      </span>
-                    </button>
-                    {chatMicBlockedPermanent && (
-                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
-                        पप-अप नखुलेमा माथि ब्राउजर URL छेउको 🔒 / ⚙️ आइकन ट्याप गरी <b>Microphone → Allow</b> गर्नुहोस्।
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 flex items-start gap-2">
-                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <span>{chatError}</span>
-                  </div>
-                )
+                <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span>{chatError}</span>
+                </div>
+              )}
+
+              {chatNotice && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">
+                  {chatNotice}
+                </div>
               )}
 
               <div ref={threadEndRef} />
             </div>
 
+            {(isChatMicPermissionError || chatMicBlockedPermanent) && (() => {
+              const launch = getPreferredCleanBrowserLaunchTarget();
+              return (
+                <div className="mx-3 sm:mx-4 mb-2 flex items-center gap-1.5">
+                  <a
+                    href={launch.href}
+                    target={launch.target}
+                    rel="noopener noreferrer"
+                    className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs transition-colors"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {launch.isAndroidIntent
+                        ? 'Chrome मा खोल्नुहोस्'
+                        : 'नयाँ ब्राउजरमा खोल्नुहोस्'}
+                    </span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleMicInput()}
+                    className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 cursor-pointer"
+                    aria-label="माइक फेरि प्रयास"
+                  >
+                    <Mic className="w-4 h-4 shrink-0" />
+                  </button>
+                </div>
+              );
+            })()}
+
             {/* Chat Input Bar */}
             <form
               onSubmit={e => {
                 e.preventDefault();
+                setChatNotice('');
                 void handleSendMessage();
               }}
               className="p-3 sm:p-4 bg-white border-t border-slate-200 flex items-end gap-2"
@@ -1379,7 +1623,7 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                     ? 'रेकर्डिङ रोकी पठाउनुहोस्'
                     : isMicTranscribing
                     ? 'आवाज लेखिँदैछ...'
-                    : 'बोलेर प्रश्न सोध्नुहोस् (Gemini ले आवाजमै जवाफ दिन्छ)'
+                    : 'बोलेर वा टाइप गरेर प्रश्न सोध्नुहोस् (आवाजमै जवाफ सुन्न सकिन्छ)'
                 }
                 aria-label="माइक्रोफोनबाट बोल्नुहोस्"
               >
@@ -1392,11 +1636,13 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                 )}
               </button>
               <textarea
+                ref={chatInputRef}
                 value={chatInput}
                 onChange={e => setChatInput(e.target.value)}
                 onKeyDown={e => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
+                    setChatNotice('');
                     void handleSendMessage();
                   }
                 }}
@@ -1572,7 +1818,9 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
                       <span>प्रमाणित वेब स्रोत लिङ्कहरू ({searchResult.groundingSources.length})</span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {searchResult.groundingSources.map((src, idx) => (
+                      {searchResult.groundingSources
+                        .filter(src => isSafeExternalHttpUrl(src.uri))
+                        .map((src, idx) => (
                         <a
                           key={`${src.uri}_${idx}`}
                           href={src.uri}
@@ -1592,6 +1840,20 @@ export const LegalChatbotDrawer: React.FC<LegalChatbotDrawerProps> = ({
           </div>
         )}
       </FontSizeScope>
+
+      <MicPermissionPromptModal
+        open={Boolean(chatMicPromptReason)}
+        reason={chatMicPromptReason || 'prompt'}
+        isRequesting={chatMicPromptRequesting}
+        noPopupDetected={chatMicPromptNoPopup}
+        autoOpenedBrowser={chatMicPromptAutoOpened}
+        onRequestNow={() => void handleRequestChatMicFromModal()}
+        onUseTyping={() => {
+          setChatMicPromptReason(null);
+          focusChatInputFallback();
+        }}
+        onClose={() => setChatMicPromptReason(null)}
+      />
     </div>
   );
 };

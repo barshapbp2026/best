@@ -10,6 +10,7 @@ import {
   buildCanonicalSectionKey,
   buildDafaSummaryDocId,
   buildPdfSummaryDocId,
+  normalizeAnusuchiLookupKey,
   normalizeSectionLookupKey,
 } from './summaryDocIds';
 import {
@@ -144,6 +145,8 @@ export function computeSummaryCoverage(
   const dafaByCanonicalRow = new Map<string, StoredDafaSummaryRecord>();
   const dafaByCanonicalSecOnly = new Map<string, StoredDafaSummaryRecord>();
   const dafaByCanonicalNormSec = new Map<string, StoredDafaSummaryRecord>();
+  const dafaByCanonicalAnuOnly = new Map<string, StoredDafaSummaryRecord>();
+  const anuRecsByPdf = new Map<string, StoredDafaSummaryRecord[]>();
   for (const d of cachedDafaSummaries) {
     const prevById = dafaById.get(d.docId);
     if (
@@ -175,7 +178,12 @@ export function computeSummaryCoverage(
         dafaByCanonicalSecOnly.set(secOnlyKey, d);
       }
 
-      const normKey = `${cPdf}||${normalizeSectionLookupKey(d.sectionId || d.titleName)}||${normalizeSectionLookupKey(d.anusuchiId)}`;
+      const secStr = (d.sectionId || '').trim();
+      const anuStr = (d.anusuchiId || '').trim();
+      const anuSource =
+        anuStr || (/^(?:अनुसूची|anusuchi|schedule)/i.test(secStr) ? secStr : '');
+      const anuNorm = normalizeAnusuchiLookupKey(anuSource);
+      const normKey = `${cPdf}||${normalizeSectionLookupKey(d.sectionId || d.titleName)}||${anuNorm}`;
       const prevNorm = dafaByCanonicalNormSec.get(normKey);
       if (
         !prevNorm ||
@@ -184,6 +192,30 @@ export function computeSummaryCoverage(
       ) {
         dafaByCanonicalNormSec.set(normKey, d);
       }
+
+      if (anuNorm) {
+        const anuOnlyKey = `${cPdf}||${anuNorm}`;
+        const prevAnu = dafaByCanonicalAnuOnly.get(anuOnlyKey);
+        if (
+          !prevAnu ||
+          (isDirtyOrIncompleteDafaRecord(prevAnu) && !isDirtyOrIncompleteDafaRecord(d)) ||
+          (!hasCleanUpdafaSummary(prevAnu) && hasCleanUpdafaSummary(d))
+        ) {
+          dafaByCanonicalAnuOnly.set(anuOnlyKey, d);
+        }
+        let list = anuRecsByPdf.get(cPdf);
+        if (!list) {
+          list = [];
+          anuRecsByPdf.set(cPdf, list);
+        }
+        list.push(d);
+      }
+    }
+  }
+  for (const [cPdf, list] of anuRecsByPdf.entries()) {
+    const genericKey = `${cPdf}||anu_generic`;
+    if (!dafaByCanonicalAnuOnly.has(genericKey) && list.length === 1) {
+      dafaByCanonicalAnuOnly.set(genericKey, list[0]);
     }
   }
 
@@ -291,16 +323,23 @@ export function computeSummaryCoverage(
       dafaReady = baseCov.dafaReady;
       updafaReady = baseCov.updafaReady;
     } else {
+      let docMatchedLiveRecord = false;
       for (const r of docRows) {
         const secKey = buildCanonicalSectionKey(r);
+        const rowSecStr = (r.section_id || '').trim();
+        const rowAnuStr = (r.anusuchi_id || '').trim();
+        const rowAnuSource =
+          rowAnuStr || (/^(?:अनुसूची|anusuchi|schedule)/i.test(rowSecStr) ? rowSecStr : '');
+        const rowAnuNorm = normalizeAnusuchiLookupKey(rowAnuSource);
         const canonRec =
           dafaByCanonicalRow.get(`${cDocKey}||${secKey}`) ||
           dafaByCanonicalSecOnly.get(
-            `${cDocKey}||${(r.section_id || '').trim()}||${(r.anusuchi_id || '').trim()}`
+            `${cDocKey}||${rowSecStr}||${rowAnuStr}`
           ) ||
           dafaByCanonicalNormSec.get(
-            `${cDocKey}||${normalizeSectionLookupKey(r.section_id || r.title_name)}||${normalizeSectionLookupKey(r.anusuchi_id)}`
-          );
+            `${cDocKey}||${normalizeSectionLookupKey(r.section_id || r.title_name)}||${rowAnuNorm}`
+          ) ||
+          (rowAnuNorm ? dafaByCanonicalAnuOnly.get(`${cDocKey}||${rowAnuNorm}`) : undefined);
         const idRec = dafaById.get(buildDafaSummaryDocId(r));
         const idRecCleanDafa = Boolean(idRec && !isDirtyOrIncompleteDafaRecord(idRec));
         const idRecCleanUp = Boolean(idRec && hasCleanUpdafaSummary(idRec));
@@ -313,6 +352,10 @@ export function computeSummaryCoverage(
                 ? { ...idRec, updafaSummary: canonRec.updafaSummary, updafaItems: canonRec.updafaItems }
                 : idRec
             : canonRec;
+
+        if (rec) {
+          docMatchedLiveRecord = true;
+        }
 
         const invEntry = invRec?.perSectionCounts?.[secKey];
         const savedRealCount = countSavedRealUpdafaItems(rec);
@@ -332,33 +375,52 @@ export function computeSummaryCoverage(
         }
       }
 
-      if (!hasLiveInventory && baseCov && baseCov.detectedUpdafas > detectedUpdafas) {
-        detectedUpdafas = baseCov.detectedUpdafas;
+      if (
+        !docMatchedLiveRecord &&
+        baseCov &&
+        (baseCov.cleanDafas > 0 || baseCov.cleanUpdafas > 0)
+      ) {
+        // This PDF's summary shard has not loaded into memory yet (e.g., startup fast-path only loads Folder 1 shards).
+        cleanDafas = baseCov.cleanDafas;
+        cleanUpdafas = baseCov.cleanUpdafas;
+        detectedUpdafas = Math.max(detectedUpdafas, baseCov.detectedUpdafas);
+        completedDetectedUpdafas = baseCov.completedDetectedUpdafas;
         sectionsWithUpdafas = Math.max(sectionsWithUpdafas, baseCov.sectionsWithUpdafas);
-        completedDetectedUpdafas = Math.max(
-          completedDetectedUpdafas,
-          Math.min(detectedUpdafas, baseCov.completedDetectedUpdafas)
-        );
+        totalRows = docRows.length > 0 ? docRows.length : baseCov.totalRows;
+        pendingDafas = Math.max(0, totalRows - cleanDafas);
+        pendingUpdafas = Math.max(0, totalRows - cleanUpdafas);
+        pendingDetectedUpdafas = Math.max(0, detectedUpdafas - completedDetectedUpdafas);
+        dafaReady = baseCov.dafaReady && totalRows > 0 && cleanDafas >= totalRows;
+        updafaReady = baseCov.updafaReady && totalRows > 0 && cleanUpdafas >= totalRows;
+      } else {
+        if (!hasLiveInventory && baseCov && baseCov.detectedUpdafas > detectedUpdafas) {
+          detectedUpdafas = baseCov.detectedUpdafas;
+          sectionsWithUpdafas = Math.max(sectionsWithUpdafas, baseCov.sectionsWithUpdafas);
+          completedDetectedUpdafas = Math.max(
+            completedDetectedUpdafas,
+            Math.min(detectedUpdafas, baseCov.completedDetectedUpdafas)
+          );
+        }
+
+        totalRows = docRows.length;
+        pendingDafas =
+          totalRows > 0
+            ? Math.max(0, totalRows - cleanDafas)
+            : docItem.totalRows > 0
+            ? docItem.totalRows
+            : 0;
+        pendingUpdafas =
+          totalRows > 0
+            ? Math.max(0, totalRows - cleanUpdafas)
+            : docItem.totalRows > 0
+            ? docItem.totalRows
+            : 0;
+        pendingDetectedUpdafas = Math.max(0, detectedUpdafas - completedDetectedUpdafas);
+
+        // Independent stage completion flags + strict combined completion flag
+        dafaReady = totalRows > 0 && cleanDafas >= totalRows;
+        updafaReady = totalRows > 0 && cleanUpdafas >= totalRows;
       }
-
-      totalRows = docRows.length;
-      pendingDafas =
-        totalRows > 0
-          ? Math.max(0, totalRows - cleanDafas)
-          : docItem.totalRows > 0
-          ? docItem.totalRows
-          : 0;
-      pendingUpdafas =
-        totalRows > 0
-          ? Math.max(0, totalRows - cleanUpdafas)
-          : docItem.totalRows > 0
-          ? docItem.totalRows
-          : 0;
-      pendingDetectedUpdafas = Math.max(0, detectedUpdafas - completedDetectedUpdafas);
-
-      // Independent stage completion flags + strict combined completion flag
-      dafaReady = totalRows > 0 && cleanDafas >= totalRows;
-      updafaReady = totalRows > 0 && cleanUpdafas >= totalRows;
     }
 
     const isComplete = pdfReady && dafaReady && updafaReady;

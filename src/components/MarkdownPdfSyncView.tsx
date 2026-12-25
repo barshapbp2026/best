@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import { marked } from 'marked';
+import { renderSafeLegalMarkdown } from '../utils/safeHtml';
 import {
   BookOpen,
   FileText,
@@ -22,7 +22,7 @@ import {
   RotateCcw,
   Eye,
   AlertCircle,
-  LogIn,
+  KeyRound,
 } from 'lucide-react';
 import { LegalRow, DocumentSummary, StoredDafaSummaryRecord } from '../types';
 import { generateMarkdownForDoc, toDeva, devaToNum, LegalMarkdownDoc } from '../utils/markdownUtils';
@@ -35,6 +35,7 @@ import {
   getDisplaySectionTitle,
   isAnusuchiRow,
   toStaticPdfUrl,
+  triggerFullPdfDownload,
 } from '../utils/urlUtils';
 import { PdfCanvasViewer, type PdfHighlightMatchInfo } from './PdfCanvasViewer';
 import { HighlightedPdfSummaryBar } from './HighlightedPdfSummaryBar';
@@ -60,10 +61,15 @@ import {
   scorePreparedLegalRowMatch,
   splitTextForHighlight,
 } from '../utils/legalSearch';
-import { buildDafaSummaryDocId } from '../utils/summaryDocIds';
+import {
+  findBestDafaRecordForRow,
+  getCachedCanonicalDafaLookupIndex,
+} from '../utils/summaryDocIds';
 import { toDevaDigits } from '../utils/summaryCoverage';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
+import { findApplicableOrdinances, findSectionAmendmentsForPdf } from '../utils/ordinanceMatcher';
+import { OrdinanceHoverBadge } from './OrdinanceHoverBadge';
 
 interface MarkdownPdfSyncViewProps {
   documents: DocumentSummary[];
@@ -161,7 +167,8 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
   const [readingTheme, setReadingTheme] = useState<'light' | 'dark' | 'sepia'>('light');
 
   // Sidebar / TOC & Strict Individual-PDF Smart Search state
-  const { isSignedIn, userApiKey, verifiedMeta, signInWithGoogle } = useUserGeminiKeySession();
+  const { hasPersonalKey, userApiKey, verifiedMeta, openKeySetupModal } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
   const [showToc, setShowToc] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [submittedSearchQuery, setSubmittedSearchQuery] = useState<string>('');
@@ -202,9 +209,10 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
 
   const activeRowDafaMap = useMemo(() => {
     const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
+    if (!cachedDafaMap || cachedDafaMap.size === 0) return m;
+    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
     for (const r of activeDocRows) {
-      const rec = cachedDafaMap.get(buildDafaSummaryDocId(r));
+      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
       if (rec) m.set(r, rec);
     }
     return m;
@@ -270,39 +278,12 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
     }
   };
 
-  // Convert markdown to HTML with interactive custom click handlers
+  // Convert markdown to XSS-safe HTML with interactive custom click handlers
   const parsedHtml = useMemo(() => {
-    marked.setOptions({
-      gfm: true,
-      breaks: true,
+    return renderSafeLegalMarkdown(currentMarkdown, {
+      allowInternalAnchors: true,
+      allowSyncLinks: true,
     });
-
-    let raw = marked.parse(currentMarkdown) as string;
-
-    // Transform sync://<page>?q=<hint> URLs into interactive click attributes (safely decoding any percent-encoded numerals)
-    raw = raw.replace(/href="sync:\/\/([^"]+)"/g, (_, targetStr: string) => {
-      const [rawPagePart, queryPart] = targetStr.split('?');
-      let decodedPage = rawPagePart || '1';
-      try {
-        decodedPage = decodeURIComponent(decodedPage);
-      } catch {
-        // fallback to raw
-      }
-      const normalizedPage = String(devaToNum(decodedPage));
-      let hint = '';
-      if (queryPart) {
-        try {
-          const params = new URLSearchParams(queryPart);
-          hint = params.get('q') || '';
-        } catch {
-          hint = '';
-        }
-      }
-      const escapedHint = hint.replace(/"/g, '&quot;');
-      return `href="#sync-page" data-sync-page="${normalizedPage}" data-sync-query="${escapedHint}" class="sync-page-btn"`;
-    });
-
-    return raw;
   }, [currentMarkdown]);
 
   // Attach click listener for dynamically rendered sync-page-btn and मुख्य प्रावधानहरू/अनुसूचीहरू links
@@ -463,7 +444,7 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
       return;
     }
 
-    if (!isSignedIn || !activeDoc) return;
+    if (!canUseGeminiAi || !activeDoc) return;
 
     setAiSearchLoading(true);
     setAiSearchError('');
@@ -619,6 +600,43 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
     }
   };
 
+  // Ordinance section amendments for active PDF
+  const matchingOrdinances = useMemo(() => {
+    if (!activeDoc?.filename) return [];
+    return findApplicableOrdinances({
+      targetPdfName: activeDoc.filename,
+      allRows,
+      cachedDafaMap,
+    });
+  }, [activeDoc, allRows, cachedDafaMap]);
+
+  const sectionAmendments = useMemo(() => {
+    if (!activeDoc?.filename) return [];
+    return findSectionAmendmentsForPdf({
+      targetPdfName: activeDoc.filename,
+      targetPdfPath: pdfRelativePath,
+      allRows,
+      cachedDafaMap,
+    });
+  }, [activeDoc, pdfRelativePath, allRows, cachedDafaMap]);
+
+  const handleOpenOrdinancePdf = (ordPath: string, ordPage?: string, ordHighlight?: string) => {
+    const match = findMatchingDoc(documents, ordPath) || findMatchingDoc(documents, ordPath.split('/').pop());
+    if (!match) return;
+    const targetNum = devaToNum(ordPage || '1');
+    setSelectedDocPath(match.path);
+    setCustomMdContent(null);
+    setTotalPdfPages(0);
+    setSyncedDataPage(targetNum);
+    setSyncedPage(toPhysicalPdfPage(match.path, targetNum));
+    setSyncedHighlightQuery(ordHighlight || '');
+    setSyncedSectionTitle(ordHighlight || match.filename);
+    setSearchQuery('');
+    setSubmittedSearchQuery('');
+    setAiSearchResult(null);
+    setAiSearchError('');
+  };
+
   // Theme classes
   const themeClasses = {
     light: 'bg-white text-slate-800 border-slate-200',
@@ -646,7 +664,7 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
       {/* Main Control Banner */}
       <FontSizeScope
         windowId="md-sync-toolbar"
-        className="bg-white rounded-2xl border border-slate-200 shadow-sm p-4 sm:p-5"
+        className="bg-white rounded-2xl border border-slate-200 shadow-sm p-3 sm:p-4"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 flex-1 min-w-0">
@@ -953,14 +971,14 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                 <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                 <span>{aiSearchError}</span>
               </div>
-              {!isSignedIn && (
+              {!canUseGeminiAi && !isAdminOrOwner && (
                 <button
                   type="button"
-                  onClick={() => void signInWithGoogle()}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 text-white text-[11px] font-bold cursor-pointer"
+                  onClick={openKeySetupModal}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
                 >
-                  <LogIn className="w-3 h-3 text-emerald-400" />
-                  <span>Sign-In</span>
+                  <KeyRound className="w-3 h-3" />
+                  <span>Gemini Key राख्नुहोस्</span>
                 </button>
               )}
             </div>
@@ -1243,9 +1261,16 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                     <FileText className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
-                    <h4 className="font-bold text-xs sm:text-sm text-white truncate">
-                      {activeDoc?.filename}
-                    </h4>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h4 className="font-bold text-xs sm:text-sm text-white truncate max-w-[240px]">
+                        {activeDoc?.filename}
+                      </h4>
+                      <OrdinanceHoverBadge
+                        placement="bottom"
+                        ordinances={matchingOrdinances}
+                        onOpenPdf={(p, pg, hl) => handleOpenOrdinancePdf(p, pg, hl)}
+                      />
+                    </div>
                     <p className="text-[11px] text-slate-400 font-mono truncate">
                       {formatDualPageLabel(pdfRelativePath, syncedPage, totalPdfPages)}
                     </p>
@@ -1282,28 +1307,31 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                 </div>
 
                 {isAdminOrOwner && (
-                  <>
-                    <a
-                      href={localProxyUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold flex items-center gap-1 transition-colors"
-                      title="मूल PDF नयाँ ट्याबमा खोल्नुहोस्"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span className="hidden sm:inline">नयाँ ट्याब</span>
-                    </a>
-
-                    <a
-                      href={`${localProxyUrl}&download=1`}
-                      download={activeDoc?.filename}
-                      className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
-                      title="PDF डाउनलोड गर्नुहोस्"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                    </a>
-                  </>
+                  <a
+                    href={localProxyUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold flex items-center gap-1 transition-colors"
+                    title="मूल PDF नयाँ ट्याबमा खोल्नुहोस्"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span className="hidden sm:inline">नयाँ ट्याब</span>
+                  </a>
                 )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void triggerFullPdfDownload(
+                      pdfRelativePath,
+                      activeDoc?.filename || 'document.pdf'
+                    );
+                  }}
+                  className="p-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
+                  title="पूरा PDF डाउनलोड गर्नुहोस्"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                </button>
                 <FontSizeControls variant="dark" className="hidden sm:inline-flex" />
               </div>
             </div>
@@ -1316,8 +1344,11 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
                   page={syncedPage}
                   title={activeDoc?.filename || 'PDF Document'}
                   highlightText={syncedHighlightQuery}
+                  ordinanceAmendments={sectionAmendments}
+                  onOpenOrdinancePdf={handleOpenOrdinancePdf}
                   suspended={suspended || miniPdfOpen}
                   allowDownload={isAdminOrOwner}
+                  isAdminOrOwner={isAdminOrOwner}
                   onNumPages={setTotalPdfPages}
                   onPageChange={setSyncedPage}
                   onHighlightMatch={setDualHighlightMatch}
@@ -1469,7 +1500,10 @@ export const MarkdownPdfSyncView: React.FC<MarkdownPdfSyncViewProps> = ({
               page={syncedPage}
               title={activeDoc?.filename || 'PDF Document'}
               highlightText={syncedHighlightQuery}
+              ordinanceAmendments={sectionAmendments}
+              onOpenOrdinancePdf={handleOpenOrdinancePdf}
               allowDownload={isAdminOrOwner}
+              isAdminOrOwner={isAdminOrOwner}
               compact
               onNumPages={setTotalPdfPages}
               onPageChange={setSyncedPage}

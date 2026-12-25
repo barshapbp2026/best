@@ -283,3 +283,38 @@ export interface PdfUpdafaInventoryRecord {
   perSectionCounts: Record<string, SectionUpdafaCountEntry>;
   updatedAt: string;
 }
+
+export interface SabdakoshEntry {
+  id: string;
+  word: string;
+  romanized?: string;
+  englishTerm?: string;
+  meaningNepali: string;
+  category?: string;
+  referenceLaw?: string;
+  pdfName?: string;
+  pdfPath?: string;
+  page?: string;
+  examples?: string[];
+  updatedByUid?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface SabdakoshDataset {
+  updatedAt: string;
+  source: string;
+  totalEntries: number;
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+  entries: SabdakoshEntry[];
+}
+
+export interface BatchProgressState {
+  active: boolean;
+  taskType: 'turso-sync' | 'updafa-scan' | 'github-sync' | 'legacy-migrate' | '';
+  title: string;
+  current: number;
+  total: number;
+  itemLabel: string;
+}

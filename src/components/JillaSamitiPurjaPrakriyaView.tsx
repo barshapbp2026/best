@@ -72,6 +72,7 @@ interface JillaSamitiPurjaPrakriyaViewProps {
   onOpenMdSync?: (filename: string, page?: string) => void;
   onOpenModal: (row: LegalRow, contextList?: LegalRow[]) => void;
   onJumpToFolder?: (folderId: string) => void;
+  isAdminOrOwner?: boolean;
 }
 
 type SubViewTab =
@@ -104,6 +105,7 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
   onOpenMdSync,
   onOpenModal,
   onJumpToFolder,
+  isAdminOrOwner = false,
 }) => {
   const [subView, setSubView] = useState<SubViewTab>('wada');
   const [selectedTrackId, setSelectedTrackId] = useState<PurjaTrackId>('bhumihin-dalit');
@@ -684,6 +686,7 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
   }, [mdbRows, mdbSearch]);
 
   const handleExportMdbCsv = () => {
+    if (!isAdminOrOwner) return;
     const headers = [
       'क्र.सं.',
       'कित्ता नं.',
@@ -954,6 +957,7 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
   ]);
 
   const handleExportChecklistCsv = () => {
+    if (!isAdminOrOwner) return;
     const header = [
       'क्र.सं.',
       'श्रेणी',
@@ -2419,14 +2423,16 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
                   },
                   'schedule'
                 )}
-                <button
-                  type="button"
-                  onClick={handleExportChecklistCsv}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>CSV डाउनलोड</span>
-                </button>
+                {isAdminOrOwner && (
+                  <button
+                    type="button"
+                    onClick={handleExportChecklistCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>CSV डाउनलोड</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setCheckedMap({})}
@@ -2608,10 +2614,40 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
               {renderCitationButton(
                 {
                   id: 'anu23k-cit',
-                  label: 'अनुसूची-२३क (अध्यादेश २०८३: ७%/१२% दस्तुर दर)',
+                  label: 'अनुसूची-२३क (२२औँ संशोधनद्वारा खारेज · अध्यादेश २०८३ सन्दर्भ)',
                   docHint: 'भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु',
                   targetSectionOrAnu: 'अनुसूची - २३क.',
                   fallbackPage: '१३४',
+                },
+                'schedule'
+              )}
+              {renderCitationButton(
+                {
+                  id: 'rule41k13-22nd-cit',
+                  label: 'नियम ४१क१३ (स्थानीय तह पूर्जा वितरण, प्रमाणीकरण र रोक्का — २२औँ संशोधन)',
+                  docHint: 'भूमि सम्बन्धी (बाइसौँ संशोधन २०८३) नियमहरू',
+                  targetSectionOrAnu: '३.',
+                  fallbackPage: '३',
+                },
+                'law'
+              )}
+              {renderCitationButton(
+                {
+                  id: 'rule41b-22nd-cit',
+                  label: 'नियम ४१ब (जग्गा छानबिन समिति · ३० वर्गमिटर नगण्य क्षेत्रफल)',
+                  docHint: 'भूमि सम्बन्धी (बाइसौँ संशोधन २०८३) नियमहरू',
+                  targetSectionOrAnu: '५.',
+                  fallbackPage: '४',
+                },
+                'law'
+              )}
+              {renderCitationButton(
+                {
+                  id: 'anu20g-22nd-cit',
+                  label: 'अनुसूची-२०ग (७७ जिल्ला · १,००० नापी प्राविधिक कोटा)',
+                  docHint: 'भूमि सम्बन्धी (बाइसौँ संशोधन २०८३) नियमहरू',
+                  targetSectionOrAnu: 'अनुसूची-२०ग.',
+                  fallbackPage: '१६',
                 },
                 'schedule'
               )}
@@ -2650,15 +2686,17 @@ export const JillaSamitiPurjaPrakriyaView: React.FC<JillaSamitiPurjaPrakriyaView
                   <span>{minuteCopied ? 'माइन्युट कपी भयो!' : 'माइन्युट पूर्ण कपी'}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={handleExportMdbCsv}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer shrink-0 shadow-xs"
-                  title="ArcGIS / Excel को लागि कित्ता तालिका CSV डाउनलोड गर्नुहोस्"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>MDB तालिका CSV डाउनलोड</span>
-                </button>
+                {isAdminOrOwner && (
+                  <button
+                    type="button"
+                    onClick={handleExportMdbCsv}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white transition-colors cursor-pointer shrink-0 shadow-xs"
+                    title="ArcGIS / Excel को लागि कित्ता तालिका CSV डाउनलोड गर्नुहोस्"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>MDB तालिका CSV डाउनलोड</span>
+                  </button>
+                )}
 
                 <button
                   type="button"

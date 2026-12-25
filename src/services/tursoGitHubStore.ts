@@ -7,6 +7,18 @@ import {
   fetchGitHubWithSmartAuth,
   resolveGitHubToken,
 } from './githubAuthHelper.js';
+import {
+  buildSummaryShardsDataset,
+  computeShardIdForPdf,
+  syncSummaryShardsToGitHub,
+  writeSummaryShardsToLocalAndPublic,
+  type SummaryShardManifest,
+  type SyncSummaryShardsResult,
+} from './summaryShardSync.js';
+import {
+  dehydrateSabdakoshEntryForStorage,
+  hydrateSabdakoshEntries,
+} from '../utils/sabdakoshStorage.js';
 import type {
   ApprovedRepoDocumentEntry,
   DafaSummaryItem,
@@ -16,6 +28,8 @@ import type {
   PdfSummaryMode,
   PdfSummarySectionItem,
   PdfUpdafaInventoryRecord,
+  SabdakoshDataset,
+  SabdakoshEntry,
   SectionUpdafaCountEntry,
   StoredDafaSummaryRecord,
   StoredPdfSummaryRecord,
@@ -59,7 +73,7 @@ export interface GitHubSyncResult {
 }
 
 const DEFAULT_OWNER_EMAIL = 'sushilpandey.sp2026@gmail.com';
-const DEFAULT_GITHUB_REPO = 'sushilpandeysp2026-git/Dafa';
+const DEFAULT_GITHUB_REPO = 'sushilpandeysp2026-git/dafa';
 
 let cachedClient: Client | null = null;
 let cachedClientKey = '';
@@ -76,34 +90,16 @@ function stripWrappingQuotes(raw: unknown): string {
   return s;
 }
 
-function readFirebaseConfigSafe(): {
+function readBundledFirebaseAppletConfig(): {
   apiKey?: string;
   projectId?: string;
   firestoreDatabaseId?: string;
+  oAuthClientId?: string;
 } {
-  const envApiKey = stripWrappingQuotes(
-    process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || ''
-  );
-  const envProjectId = stripWrappingQuotes(
-    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
-  );
-  const envDbId = stripWrappingQuotes(
-    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
-      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
-      ''
-  );
-  if (envApiKey) {
-    return {
-      apiKey: envApiKey,
-      projectId: envProjectId || undefined,
-      firestoreDatabaseId: envDbId || undefined,
-    };
-  }
-
   try {
     const req = createRequire(import.meta.url);
     const bundled = req('../../firebase-applet-config.json');
-    if (bundled && typeof bundled === 'object' && bundled.apiKey) {
+    if (bundled && typeof bundled === 'object') {
       return bundled;
     }
   } catch {
@@ -132,6 +128,52 @@ function readFirebaseConfigSafe(): {
   }
   return {};
 }
+
+function readFirebaseConfigSafe(): {
+  apiKey?: string;
+  projectId?: string;
+  firestoreDatabaseId?: string;
+  oAuthClientId?: string;
+} {
+  const bundled = readBundledFirebaseAppletConfig();
+  const envApiKey = stripWrappingQuotes(
+    process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || ''
+  );
+  const envProjectId = stripWrappingQuotes(
+    process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ''
+  );
+  const envDbId = stripWrappingQuotes(
+    process.env.FIREBASE_FIRESTORE_DATABASE_ID ||
+      process.env.VITE_FIREBASE_FIRESTORE_DATABASE_ID ||
+      ''
+  );
+  const envOAuthClientId = stripWrappingQuotes(
+    process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || ''
+  );
+  if (envApiKey) {
+    return {
+      apiKey: envApiKey,
+      projectId: envProjectId || bundled.projectId || undefined,
+      firestoreDatabaseId: envDbId || bundled.firestoreDatabaseId || undefined,
+      oAuthClientId: envOAuthClientId || bundled.oAuthClientId || undefined,
+    };
+  }
+  return {
+    ...bundled,
+    oAuthClientId: envOAuthClientId || bundled.oAuthClientId || undefined,
+  };
+}
+
+function getAllowedGoogleClientIds(cfg: { oAuthClientId?: string }): string[] {
+  const candidates = [
+    stripWrappingQuotes(process.env.GOOGLE_CLIENT_ID || ''),
+    stripWrappingQuotes(process.env.VITE_GOOGLE_CLIENT_ID || ''),
+    stripWrappingQuotes(cfg.oAuthClientId || ''),
+  ].filter(Boolean);
+  return Array.from(new Set(candidates));
+}
+
+
 
 function cleanEnvToken(raw: unknown): string {
   let s = stripWrappingQuotes(raw);
@@ -443,6 +485,62 @@ export async function ensureTursoSchema(): Promise<Client> {
         per_section_json TEXT NOT NULL DEFAULT '{}',
         updated_at TEXT NOT NULL
       )`,
+      `CREATE TABLE IF NOT EXISTS sabdakosh_entries (
+        id TEXT PRIMARY KEY NOT NULL,
+        word TEXT NOT NULL,
+        romanized TEXT NOT NULL DEFAULT '',
+        english_term TEXT NOT NULL DEFAULT '',
+        meaning_nepali TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT '',
+        reference_law TEXT NOT NULL DEFAULT '',
+        pdf_name TEXT NOT NULL DEFAULT '',
+        pdf_path TEXT NOT NULL DEFAULT '',
+        page TEXT NOT NULL DEFAULT '',
+        examples_json TEXT NOT NULL DEFAULT '[]',
+        updated_by_uid TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_sabdakosh_word ON sabdakosh_entries(word)`,
+      `CREATE TABLE IF NOT EXISTS search_learning_rules (
+        id TEXT PRIMARY KEY NOT NULL,
+        kind TEXT NOT NULL,
+        label_ne TEXT NOT NULL,
+        roman_alias TEXT NOT NULL DEFAULT '',
+        deva_target TEXT NOT NULL DEFAULT '',
+        pattern_norm TEXT NOT NULL DEFAULT '',
+        query_tokens_json TEXT NOT NULL DEFAULT '[]',
+        target_pdf_path TEXT NOT NULL DEFAULT '',
+        target_pdf_name TEXT NOT NULL DEFAULT '',
+        target_section_id TEXT NOT NULL DEFAULT '',
+        weight_delta INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT NOT NULL DEFAULT 'admin',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS search_qa_logs (
+        id TEXT PRIMARY KEY NOT NULL,
+        timestamp TEXT NOT NULL,
+        source TEXT NOT NULL,
+        query TEXT NOT NULL,
+        normalized_query TEXT NOT NULL DEFAULT '',
+        scope_badge TEXT NOT NULL DEFAULT '',
+        matched_pdf_path TEXT NOT NULL DEFAULT '',
+        matched_pdf_name TEXT NOT NULL DEFAULT '',
+        matched_section TEXT NOT NULL DEFAULT '',
+        matched_updafa TEXT NOT NULL DEFAULT '',
+        item_count INTEGER NOT NULL DEFAULT 0,
+        auto_score INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'fair',
+        diagnostic_ne TEXT NOT NULL DEFAULT '',
+        unmapped_roman_json TEXT NOT NULL DEFAULT '[]',
+        user_rating TEXT NOT NULL DEFAULT '',
+        correction_json TEXT NOT NULL DEFAULT '',
+        improved_after_fix INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_search_qa_logs_ts ON search_qa_logs(timestamp DESC)`,
     ];
     await client.batch(statements, 'write');
     try {
@@ -475,18 +573,80 @@ export async function ensureTursoSchema(): Promise<Client> {
   return client;
 }
 
-async function runTursoRead<T>(fn: (client: Client) => Promise<T>): Promise<T> {
-  const client = schemaInitialized ? getTursoClient() : getTursoClient();
+const TURSO_READ_BLOCKED_COOLDOWN_MS = 10 * 60 * 1000;
+const TURSO_READ_TRANSIENT_COOLDOWN_MS = 2 * 60 * 1000;
+const TURSO_READ_TIMEOUT_MS = 6000;
+let tursoReadBlockedUntil = 0;
+
+function isTursoReadBlockedError(err: unknown): boolean {
+  const e = err as { code?: unknown; message?: unknown; cause?: { message?: unknown; code?: unknown } } | null;
+  if (!e) return false;
+  const code = String(e.code || e.cause?.code || '').toUpperCase();
+  const msg = `${String(e.message || '')} ${String(e.cause?.message || '')}`.toLowerCase();
+  return (
+    code === 'BLOCKED' ||
+    msg.includes('sql read operations are forbidden') ||
+    msg.includes('reads are blocked') ||
+    msg.includes('operation was blocked')
+  );
+}
+
+function isTursoTransientFailure(err: unknown): boolean {
+  const msg = String((err as { message?: unknown } | null)?.message || '').toLowerCase();
+  return (
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('fetch failed') ||
+    msg.includes('econnreset') ||
+    msg.includes('enotfound') ||
+    msg.includes('402') ||
+    msg.includes('429') ||
+    msg.includes('503')
+  );
+}
+
+async function withTursoTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    return await fn(client);
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timeout after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function runTursoRead<T>(fn: (client: Client) => Promise<T>): Promise<T> {
+  if (Date.now() < tursoReadBlockedUntil) {
+    throw Object.assign(new Error('Turso SQL read operations are temporarily paused (quota blocked); serving GitHub/local fallback.'), {
+      code: 'BLOCKED',
+    });
+  }
+  const client = getTursoClient();
+  try {
+    return await withTursoTimeout(fn(client), TURSO_READ_TIMEOUT_MS, 'Turso read');
   } catch (err: any) {
+    if (isTursoReadBlockedError(err)) {
+      if (Date.now() >= tursoReadBlockedUntil) {
+        console.info('[Turso] Read quota blocked — pausing Turso reads for 10m and serving GitHub/local JSON fallback.');
+      }
+      tursoReadBlockedUntil = Date.now() + TURSO_READ_BLOCKED_COOLDOWN_MS;
+      throw err;
+    }
+    if (isTursoTransientFailure(err)) {
+      tursoReadBlockedUntil = Date.now() + TURSO_READ_TRANSIENT_COOLDOWN_MS;
+      throw err;
+    }
     const msg = String(err?.message || '').toLowerCase();
     if (
       !schemaInitialized &&
       (msg.includes('no such table') || msg.includes('no such column'))
     ) {
-      const initializedClient = await ensureTursoSchema();
-      return await fn(initializedClient);
+      const initializedClient = await withTursoTimeout(ensureTursoSchema(), TURSO_READ_TIMEOUT_MS, 'Turso schema');
+      return await withTursoTimeout(fn(initializedClient), TURSO_READ_TIMEOUT_MS, 'Turso read retry');
     }
     throw err;
   }
@@ -512,6 +672,158 @@ function parseJsonArray<T = string>(raw: unknown): T[] {
   }
 }
 
+async function verifyDirectGoogleAccessToken(
+  token: string,
+  allowedClientIds: string[]
+): Promise<{ uid: string; email: string; displayName: string }> {
+  if (allowedClientIds.length === 0) {
+    throw new Error('Google Sign-In Client ID कन्फिगर गरिएको छैन।');
+  }
+
+  const infoRes = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`,
+    { signal: AbortSignal.timeout(6000) }
+  );
+  if (!infoRes.ok) {
+    throw new Error('अमान्य वा म्याद सकिएको Google लगइन टोकन। कृपया पुनः Google Sign-In गर्नुहोस्।');
+  }
+
+  const info = (await infoRes.json()) as any;
+  const aud = String(info?.aud || '').trim();
+  const azp = String(info?.azp || '').trim();
+  const audienceAllowed = allowedClientIds.some(id => id === aud || (azp && id === azp));
+  if (!audienceAllowed) {
+    throw new Error('यो Google लगइन टोकन यस एपको लागि मान्य छैन।');
+  }
+
+  const emailVerified = info?.email_verified === true || info?.email_verified === 'true';
+  const email = normalizeEmail(info?.email);
+  const sub = String(info?.sub || '').trim();
+  if (!email || !sub) {
+    throw new Error('Google खाता प्रमाणित हुन सकेन।');
+  }
+  if (!emailVerified) {
+    throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
+  }
+
+  let displayName = email.split('@')[0] || 'प्रयोगकर्ता';
+  try {
+    const profileRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(4000),
+    });
+    if (profileRes.ok) {
+      const profile = (await profileRes.json()) as any;
+      if (typeof profile?.name === 'string' && profile.name.trim()) {
+        displayName = profile.name.trim();
+      }
+    }
+  } catch {
+    // non-fatal: fall back to email prefix
+  }
+
+  return {
+    uid: `google:${sub}`,
+    email,
+    displayName: displayName.slice(0, 120),
+  };
+}
+
+export const SESSION_COOKIE_NAME = 'nepal_legal_session';
+
+let ephemeralSessionSigningSecret: Buffer | null = null;
+
+function getSessionSigningSecret(): Buffer {
+  const explicit = stripWrappingQuotes(process.env.AUTH_SESSION_SECRET || '');
+  if (explicit.length >= 16) {
+    return crypto.createHash('sha256').update(`explicit:${explicit}`).digest();
+  }
+  const serverEntropy = stripWrappingQuotes(
+    process.env.TURSO_AUTH_TOKEN ||
+      process.env.GITHUB_TOKEN ||
+      process.env.GEMINI_API_KEY ||
+      ''
+  );
+  if (serverEntropy.length >= 12) {
+    return crypto
+      .createHmac('sha256', 'nepal-legal-session-secret-v1')
+      .update(serverEntropy)
+      .digest();
+  }
+  if (!ephemeralSessionSigningSecret) {
+    ephemeralSessionSigningSecret = crypto.randomBytes(32);
+  }
+  return ephemeralSessionSigningSecret;
+}
+
+export interface SignedSessionPayload {
+  uid: string;
+  email: string;
+  displayName: string;
+  iat: number;
+  exp: number;
+}
+
+export function createSignedSessionToken(
+  user: { uid: string; email: string; displayName?: string },
+  ttlSeconds = 43200
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const safeTtl = Math.max(300, Math.min(30 * 24 * 3600, Math.floor(ttlSeconds)));
+  const payload: SignedSessionPayload = {
+    uid: clampStr(user.uid, 160),
+    email: normalizeEmail(user.email),
+    displayName: clampStr(user.displayName || user.email.split('@')[0] || 'प्रयोगकर्ता', 120),
+    iat: nowSec,
+    exp: nowSec + safeTtl,
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSessionSigningSecret())
+    .update(`nls1.${encoded}`)
+    .digest('base64url');
+  return `nls1.${encoded}.${sig}`;
+}
+
+export function verifySignedSessionToken(token: string): SignedSessionPayload | null {
+  const trimmed = String(token || '').trim();
+  if (!trimmed.startsWith('nls1.')) return null;
+  const parts = trimmed.split('.');
+  if (parts.length !== 3 || parts[0] !== 'nls1' || !parts[1] || !parts[2]) {
+    return null;
+  }
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getSessionSigningSecret())
+      .update(`nls1.${parts[1]}`)
+      .digest();
+    const providedSig = Buffer.from(parts[2], 'base64url');
+    if (
+      expectedSig.length !== providedSig.length ||
+      !crypto.timingSafeEqual(expectedSig, providedSig)
+    ) {
+      return null;
+    }
+    const decoded = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as any;
+    const uid = clampStr(decoded?.uid, 160);
+    const email = normalizeEmail(decoded?.email);
+    const exp = Number(decoded?.exp || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!uid || !email || !email.includes('@') || !Number.isFinite(exp) || exp <= nowSec) {
+      return null;
+    }
+    return {
+      uid,
+      email,
+      displayName: clampStr(decoded?.displayName || email.split('@')[0] || 'प्रयोगकर्ता', 120),
+      iat: Number(decoded?.iat || 0),
+      exp,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyFirebaseTokenAndResolveRole(
   authHeader: string | undefined
 ): Promise<VerifiedTursoUser> {
@@ -523,93 +835,154 @@ export async function verifyFirebaseTokenAndResolveRole(
   }
 
   const cfg = readFirebaseConfigSafe();
-  if (!cfg.apiKey) {
-    throw new Error('Firebase कन्फिगरेसन (API Key) फेला परेन।');
-  }
+  const allowedGoogleClientIds = getAllowedGoogleClientIds(cfg);
+  const looksLikeJwt = token.split('.').length === 3;
 
-  const lookupRes = await fetch(
-    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token }),
+  let uid = '';
+  let email = '';
+  let displayName = 'प्रयोगकर्ता';
+
+  if (token.startsWith('nls1.')) {
+    const session = verifySignedSessionToken(token);
+    if (!session) {
+      throw new Error('लगइन सेसनको म्याद सकियो वा अमान्य भयो। कृपया पुनः Google Sign-In गर्नुहोस्।');
     }
-  );
-  if (!lookupRes.ok) {
-    const errJson = (await lookupRes.json().catch(() => null)) as any;
-    const fbMsg = String(errJson?.error?.message || '').trim();
-    const detail = fbMsg ? ` (${fbMsg})` : '';
-    throw new Error(`अमान्य वा म्याद सकिएको लगइन टोकन${detail}। कृपया पुनः Sign-In गर्नुहोस्।`);
+    uid = session.uid;
+    email = session.email;
+    displayName = session.displayName;
+  } else if (!looksLikeJwt) {
+    const verifiedGoogle = await verifyDirectGoogleAccessToken(token, allowedGoogleClientIds);
+    uid = verifiedGoogle.uid;
+    email = verifiedGoogle.email;
+    displayName = verifiedGoogle.displayName;
+  } else {
+    if (!cfg.apiKey) {
+      const verifiedGoogle = await verifyDirectGoogleAccessToken(token, allowedGoogleClientIds);
+      uid = verifiedGoogle.uid;
+      email = verifiedGoogle.email;
+      displayName = verifiedGoogle.displayName;
+    } else {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: token }),
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (!lookupRes.ok) {
+        const errJson = (await lookupRes.json().catch(() => null)) as any;
+        const fbMsg = String(errJson?.error?.message || '').trim();
+        const detail = fbMsg ? ` (${fbMsg})` : '';
+        throw new Error(`अमान्य वा म्याद सकिएको लगइन टोकन${detail}। कृपया पुनः Sign-In गर्नुहोस्।`);
+      }
+
+      const data = (await lookupRes.json()) as any;
+      const fbUser = Array.isArray(data?.users) ? data.users[0] : null;
+      if (!fbUser || !fbUser.localId || !fbUser.email) {
+        throw new Error('प्रयोगकर्ता प्रमाणित हुन सकेन।');
+      }
+      if (!fbUser.emailVerified) {
+        throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
+      }
+
+      uid = String(fbUser.localId).trim();
+      email = normalizeEmail(fbUser.email);
+      displayName = String(fbUser.displayName || 'प्रयोगकर्ता').slice(0, 120);
+    }
   }
 
-  const data = (await lookupRes.json()) as any;
-  const fbUser = Array.isArray(data?.users) ? data.users[0] : null;
-  if (!fbUser || !fbUser.localId || !fbUser.email) {
-    throw new Error('प्रयोगकर्ता प्रमाणित हुन सकेन।');
-  }
-  if (!fbUser.emailVerified) {
-    throw new Error('कृपया प्रमाणित Google इमेल खाता प्रयोग गर्नुहोस्।');
-  }
-
-  const uid = String(fbUser.localId).trim();
-  const email = normalizeEmail(fbUser.email);
-  const displayName = String(fbUser.displayName || 'प्रयोगकर्ता').slice(0, 120);
   const isOwner = isSingleOwnerMatch(email, uid);
 
   let isAdmin = false;
   let autoClaimedUid = false;
 
-  if (!isOwner && isTursoConfigured()) {
-    try {
-      const client = await ensureTursoSchema();
-      const rs = await client.execute({
-        sql: `SELECT email, uid, role FROM admins WHERE uid = ? OR LOWER(email) = ? LIMIT 2`,
-        args: [uid, email],
-      });
+  if (!isOwner) {
+    let tursoLookupFailed = false;
+    if (isTursoConfigured()) {
+      try {
+        const lookupAdmin = async () => {
+          return runTursoRead(client =>
+            client.execute({
+              sql: `SELECT email, uid, role FROM admins WHERE uid = ? OR LOWER(email) = ? LIMIT 2`,
+              args: [uid, email],
+            })
+          );
+        };
+        let timeoutId: ReturnType<typeof setTimeout> | null = null;
+        const rs = await Promise.race([
+          lookupAdmin(),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error('Turso role lookup timeout')), 2500);
+          }),
+        ]).finally(() => {
+          if (timeoutId) clearTimeout(timeoutId);
+        });
 
-      for (const row of rs.rows) {
-        const rowEmail = normalizeEmail(row.email);
-        const rowUid = String(row.uid || '').trim();
+        for (const row of rs.rows) {
+          const rowEmail = normalizeEmail(row.email);
+          const rowUid = String(row.uid || '').trim();
 
-        if (rowUid && rowUid === uid) {
-          isAdmin = true;
-          // Keep email in sync if needed
-          if (rowEmail !== email && email) {
-            await client.execute({
-              sql: `UPDATE admins SET email = ?, updated_at = ? WHERE uid = ?`,
-              args: [email, new Date().toISOString(), uid],
-            });
-            void syncAdminsToGitHub();
+          if (rowUid && rowUid === uid) {
+            isAdmin = true;
+            // Keep email in sync if needed
+            if (rowEmail !== email && email) {
+              void ensureTursoSchema()
+                .then(client =>
+                  client.execute({
+                    sql: `UPDATE admins SET email = ?, updated_at = ? WHERE uid = ?`,
+                    args: [email, new Date().toISOString(), uid],
+                  })
+                )
+                .then(() => syncAdminsToGitHub())
+                .catch(() => null);
+            }
+            break;
           }
-          break;
-        }
 
-        // First-login auto-UID claim when Owner pre-added Admin by Gmail only (empty UID)
-        if (!rowUid && rowEmail === email) {
-          const nowIso = new Date().toISOString();
-          await client.execute({
-            sql: `UPDATE admins SET uid = ?, updated_at = ? WHERE LOWER(email) = ? AND uid = ''`,
-            args: [uid, nowIso, rowEmail],
-          });
-          isAdmin = true;
-          autoClaimedUid = true;
-          // Sync updated data/admins.json to GitHub immediately
-          await syncAdminsToGitHub().catch(() => null);
-          break;
+          // First-login auto-UID claim when Owner pre-added Admin by Gmail only (empty UID)
+          if (!rowUid && rowEmail === email) {
+            const nowIso = new Date().toISOString();
+            const client = await ensureTursoSchema();
+            await client.execute({
+              sql: `UPDATE admins SET uid = ?, updated_at = ? WHERE LOWER(email) = ? AND uid = ''`,
+              args: [uid, nowIso, rowEmail],
+            });
+            isAdmin = true;
+            autoClaimedUid = true;
+            // Sync updated data/admins.json to GitHub immediately
+            await syncAdminsToGitHub().catch(() => null);
+            break;
+          }
+
+          // Match verified Google email across direct OAuth ('google:sub') and legacy provider UIDs
+          if (
+            rowEmail === email &&
+            rowUid &&
+            rowUid.startsWith('google:') !== uid.startsWith('google:')
+          ) {
+            isAdmin = true;
+            break;
+          }
         }
+      } catch {
+        tursoLookupFailed = true;
       }
-    } catch {
-      // Non-fatal lookup failure leaves isAdmin = false
     }
-  } else if (!isOwner) {
-    const fallbackAdmins = await readFallbackJsonFromGitHubOrLocal<{
-      admins?: TursoAdminEntry[];
-    }>('data/admins.json');
-    if (Array.isArray(fallbackAdmins?.admins)) {
-      const match = fallbackAdmins.admins.find(
-        a => (a.uid && a.uid === uid) || (!a.uid && normalizeEmail(a.email) === email)
-      );
-      if (match) isAdmin = true;
+
+    if (!isTursoConfigured() || tursoLookupFailed) {
+      const fallbackAdmins = await readFallbackJsonFromGitHubOrLocal<{
+        admins?: TursoAdminEntry[];
+      }>('data/admins.json');
+      if (Array.isArray(fallbackAdmins?.admins)) {
+        const match = fallbackAdmins.admins.find(
+          a =>
+            (a.uid && a.uid === uid) ||
+            (normalizeEmail(a.email) === email && (!a.uid || a.uid.startsWith('google:') !== uid.startsWith('google:')))
+        );
+        if (match) isAdmin = true;
+      }
     }
   }
 
@@ -629,9 +1002,15 @@ export async function verifyFirebaseTokenAndResolveRole(
 // GitHub Sync Helpers (data/admins.json & data/summaries.json)
 // ============================================================================
 
+function resolveLocalRepoFile(...segments: string[]): string {
+  const cwdFn = process['cwd'].bind(process);
+  return path.resolve(/* turbopackIgnore: true */ cwdFn(), ...segments);
+}
+
 function mirrorJsonToLocalAndPublic(repoRelPath: string, serializedJson: string): void {
+  if (process.env.VERCEL) return;
   try {
-    const localPath = path.resolve(process.cwd(), repoRelPath);
+    const localPath = resolveLocalRepoFile(repoRelPath);
     fs.mkdirSync(path.dirname(localPath), { recursive: true });
     fs.writeFileSync(localPath, serializedJson, 'utf8');
   } catch {
@@ -640,10 +1019,13 @@ function mirrorJsonToLocalAndPublic(repoRelPath: string, serializedJson: string)
   if (
     repoRelPath === 'data/summaries.json' ||
     repoRelPath === 'data/pdfs.json' ||
-    repoRelPath === 'data/updafa_inventory.json'
+    repoRelPath === 'data/pdf_voice_index.json' ||
+    repoRelPath === 'data/updafa_inventory.json' ||
+    repoRelPath === 'data/sabdakosh.json' ||
+    repoRelPath === 'data/search_learning_rules.json'
   ) {
     try {
-      const publicPath = path.resolve(process.cwd(), 'public', repoRelPath);
+      const publicPath = resolveLocalRepoFile(['pub', 'lic'].join(''), repoRelPath);
       fs.mkdirSync(path.dirname(publicPath), { recursive: true });
       fs.writeFileSync(publicPath, serializedJson, 'utf8');
     } catch {
@@ -657,8 +1039,9 @@ async function commitJsonFileToGitHub(
   payload: unknown,
   commitMessage: string
 ): Promise<GitHubSyncResult> {
-  const isLargeSummariesFile = repoRelPath === 'data/summaries.json';
-  const serializedJson = isLargeSummariesFile
+  const isLargeCompactFile =
+    repoRelPath === 'data/summaries.json' || repoRelPath === 'data/sabdakosh.json';
+  const serializedJson = isLargeCompactFile
     ? JSON.stringify(payload)
     : `${JSON.stringify(payload, null, 2)}\n`;
   mirrorJsonToLocalAndPublic(repoRelPath, serializedJson);
@@ -730,13 +1113,15 @@ async function commitJsonFileToGitHub(
       };
     }
 
-    // Also update local workspace file when running in stateful Express/local dev
-    try {
-      const localPath = path.resolve(process.cwd(), repoRelPath);
-      fs.mkdirSync(path.dirname(localPath), { recursive: true });
-      fs.writeFileSync(localPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-    } catch {
-      // Read-only filesystem on Vercel serverless is expected
+    // Also update local workspace file when running in stateful Express/local dev (keep compact format parity)
+    if (!process.env.VERCEL) {
+      try {
+        const localPath = resolveLocalRepoFile(repoRelPath);
+        fs.mkdirSync(path.dirname(localPath), { recursive: true });
+        fs.writeFileSync(localPath, serializedJson, 'utf8');
+      } catch {
+        // Read-only filesystem on Vercel serverless is expected
+      }
     }
 
     return {
@@ -797,17 +1182,19 @@ async function readFallbackJsonFromGitHubOrLocal<T>(
     // ignore
   }
 
-  try {
-    const localPath = path.resolve(process.cwd(), repoRelPath);
-    if (fs.existsSync(localPath)) {
-      return JSON.parse(fs.readFileSync(localPath, 'utf8')) as T;
+  if (!process.env.VERCEL) {
+    try {
+      const localPath = resolveLocalRepoFile(repoRelPath);
+      if (fs.existsSync(localPath)) {
+        return JSON.parse(fs.readFileSync(localPath, 'utf8')) as T;
+      }
+      const publicPath = resolveLocalRepoFile(['pub', 'lic'].join(''), repoRelPath);
+      if (fs.existsSync(publicPath)) {
+        return JSON.parse(fs.readFileSync(publicPath, 'utf8')) as T;
+      }
+    } catch {
+      // ignore
     }
-    const publicPath = path.resolve(process.cwd(), 'public', repoRelPath);
-    if (fs.existsSync(publicPath)) {
-      return JSON.parse(fs.readFileSync(publicPath, 'utf8')) as T;
-    }
-  } catch {
-    // ignore
   }
 
   return null;
@@ -818,10 +1205,16 @@ async function readFallbackJsonFromGitHubOrLocal<T>(
 // ============================================================================
 
 export async function listAdminsFromTurso(): Promise<TursoAdminEntry[]> {
-  if (!isTursoConfigured()) return [];
-  const client = await ensureTursoSchema();
-  const rs = await client.execute(
-    `SELECT email, uid, role, added_by_email, created_at, updated_at FROM admins ORDER BY created_at DESC`
+  if (!isTursoConfigured()) {
+    const fallback = await readFallbackJsonFromGitHubOrLocal<{ admins?: TursoAdminEntry[] }>(
+      'data/admins.json'
+    );
+    return Array.isArray(fallback?.admins) ? fallback.admins : [];
+  }
+  const rs = await runTursoRead(client =>
+    client.execute(
+      `SELECT email, uid, role, added_by_email, created_at, updated_at FROM admins ORDER BY created_at DESC`
+    )
   );
   return rs.rows.map(r => ({
     email: normalizeEmail(r.email),
@@ -1098,31 +1491,95 @@ async function readSummariesFallbackFromGitHub(options: {
   nextOffset?: number | null;
 }> {
   const { type, docId, pdfPath, since, offset = 0, limit, tursoConfigured } = options;
-  const needSummariesJson = type !== 'metadata';
+  const needSummariesData = type !== 'metadata';
+  const needDafasData = type === 'all' || type === 'dafa';
   const needPdfsJson = type === 'all' || type === 'core' || type === 'metadata';
+
+  let pdfs: StoredPdfSummaryRecord[] = [];
+  let dafas: StoredDafaSummaryRecord[] = [];
+  let metas: TursoPdfMetadataRecord[] = [];
+  let loadedFromShards = false;
+
+  const pdfsFallbackPromise = needPdfsJson
+    ? readFallbackJsonFromGitHubOrLocal<{
+        pdfs?: TursoPdfMetadataRecord[];
+      }>('data/pdfs.json')
+    : Promise.resolve(null);
+
+  if (needSummariesData) {
+    try {
+      const manifest = await readFallbackJsonFromGitHubOrLocal<SummaryShardManifest>(
+        'data/summary-shards/manifest.json'
+      );
+      if (manifest && Array.isArray(manifest.shards)) {
+        const catalogFile = manifest.pdfCatalogFile || 'pdf-summaries.json';
+        const catalog = await readFallbackJsonFromGitHubOrLocal<{
+          pdfSummaries?: StoredPdfSummaryRecord[];
+          pdfMetadata?: TursoPdfMetadataRecord[];
+        }>(`data/summary-shards/${catalogFile}`);
+
+        if (catalog) {
+          loadedFromShards = true;
+          pdfs = Array.isArray(catalog.pdfSummaries) ? catalog.pdfSummaries : [];
+          metas = Array.isArray(catalog.pdfMetadata) ? catalog.pdfMetadata : [];
+
+          if (needDafasData) {
+            const targetShardId = pdfPath ? computeShardIdForPdf(pdfPath) : '';
+            const shardsToLoad = targetShardId
+              ? manifest.shards.filter(
+                  s =>
+                    s.id === targetShardId ||
+                    s.pdfPath === pdfPath ||
+                    s.pdfKey === pdfPath?.trim().toLowerCase()
+                )
+              : manifest.shards;
+
+            const CONCURRENCY = 6;
+            const collected: StoredDafaSummaryRecord[][] = new Array(shardsToLoad.length);
+            let cursor = 0;
+            const workers = Array.from(
+              { length: Math.min(CONCURRENCY, Math.max(1, shardsToLoad.length)) },
+              async () => {
+                while (cursor < shardsToLoad.length) {
+                  const idx = cursor++;
+                  const shardEntry = shardsToLoad[idx];
+                  const items = await readFallbackJsonFromGitHubOrLocal<StoredDafaSummaryRecord[]>(
+                    `data/summary-shards/${shardEntry.file}`
+                  );
+                  collected[idx] = Array.isArray(items) ? items : [];
+                }
+              }
+            );
+            await Promise.all(workers);
+            dafas = collected.flat();
+          }
+        }
+      }
+    } catch {
+      loadedFromShards = false;
+    }
+  }
+
   const [summariesFallback, pdfsFallback] = await Promise.all([
-    needSummariesJson
+    needSummariesData && !loadedFromShards
       ? readFallbackJsonFromGitHubOrLocal<{
           pdfSummaries?: StoredPdfSummaryRecord[];
           dafaSummaries?: StoredDafaSummaryRecord[];
           pdfMetadata?: TursoPdfMetadataRecord[];
         }>('data/summaries.json')
       : Promise.resolve(null),
-    needPdfsJson
-      ? readFallbackJsonFromGitHubOrLocal<{
-          pdfs?: TursoPdfMetadataRecord[];
-        }>('data/pdfs.json')
-      : Promise.resolve(null),
+    pdfsFallbackPromise,
   ]);
 
-  let pdfs = Array.isArray(summariesFallback?.pdfSummaries) ? summariesFallback.pdfSummaries : [];
-  let dafas = Array.isArray(summariesFallback?.dafaSummaries) ? summariesFallback.dafaSummaries : [];
-  let metas =
-    Array.isArray(pdfsFallback?.pdfs) && pdfsFallback.pdfs.length > 0
-      ? pdfsFallback.pdfs
-      : Array.isArray(summariesFallback?.pdfMetadata)
-        ? summariesFallback.pdfMetadata
-        : [];
+  if (!loadedFromShards && summariesFallback) {
+    pdfs = Array.isArray(summariesFallback.pdfSummaries) ? summariesFallback.pdfSummaries : [];
+    dafas = Array.isArray(summariesFallback.dafaSummaries) ? summariesFallback.dafaSummaries : [];
+  }
+  if (Array.isArray(pdfsFallback?.pdfs) && pdfsFallback.pdfs.length > 0) {
+    metas = pdfsFallback.pdfs;
+  } else if (metas.length === 0 && Array.isArray(summariesFallback?.pdfMetadata)) {
+    metas = summariesFallback.pdfMetadata;
+  }
 
   if (docId) {
     pdfs = pdfs.filter(p => p.docId === docId);
@@ -1172,8 +1629,22 @@ async function readSummariesFallbackFromGitHub(options: {
   };
 }
 
+export interface TursoDeltaHeadInfo {
+  totalPdf: number;
+  maxPdfUpdatedAt: string;
+  totalDafa: number;
+  maxDafaUpdatedAt: string;
+  totalMeta: number;
+  maxMetaUpdatedAt: string;
+  totalUpdafaInventory: number;
+  maxUpdafaUpdatedAt: string;
+  totalSabdakosh: number;
+  maxSabdakoshUpdatedAt: string;
+  maxUpdatedAt: string;
+}
+
 export async function readAllSummariesFromTurso(options?: {
-  type?: 'all' | 'core' | 'pdf' | 'dafa' | 'metadata';
+  type?: 'all' | 'core' | 'pdf' | 'dafa' | 'metadata' | 'delta-head';
   docId?: string;
   pdfPath?: string;
   since?: string;
@@ -1189,6 +1660,7 @@ export async function readAllSummariesFromTurso(options?: {
   totalDafas?: number;
   hasMore?: boolean;
   nextOffset?: number | null;
+  deltaHead?: TursoDeltaHeadInfo;
 }> {
   const type = options?.type || 'all';
   const docId = String(options?.docId || '').trim();
@@ -1203,6 +1675,85 @@ export async function readAllSummariesFromTurso(options?: {
   const rawOffset = Number(options?.offset);
   const offset =
     Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+
+  if (type === 'delta-head') {
+    if (isTursoConfigured()) {
+      try {
+        const deltaHead = await runTursoRead(async client => {
+          const [pdfRs, dafaRs, metaRs, upRs, sabdaRs] = await Promise.all([
+            client.execute(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_u FROM pdf_summaries WHERE is_public = 1`),
+            client.execute(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_u FROM dafa_summaries WHERE is_public = 1`),
+            client.execute(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_u FROM pdf_metadata`),
+            client.execute(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_u FROM updafa_inventory`).catch(() => ({ rows: [] as any[] })),
+            client.execute(`SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_u FROM sabdakosh_entries`).catch(() => ({ rows: [] as any[] })),
+          ]);
+          const totalPdf = Number((pdfRs.rows[0] as any)?.cnt ?? 0);
+          const maxPdfUpdatedAt = String((pdfRs.rows[0] as any)?.max_u || '');
+          const totalDafa = Number((dafaRs.rows[0] as any)?.cnt ?? 0);
+          const maxDafaUpdatedAt = String((dafaRs.rows[0] as any)?.max_u || '');
+          const totalMeta = Number((metaRs.rows[0] as any)?.cnt ?? 0);
+          const maxMetaUpdatedAt = String((metaRs.rows[0] as any)?.max_u || '');
+          const totalUpdafaInventory = Number((upRs.rows[0] as any)?.cnt ?? 0);
+          const maxUpdafaUpdatedAt = String((upRs.rows[0] as any)?.max_u || '');
+          const totalSabdakosh = Number((sabdaRs.rows[0] as any)?.cnt ?? 0);
+          const maxSabdakoshUpdatedAt = String((sabdaRs.rows[0] as any)?.max_u || '');
+          const maxUpdatedAt = [maxPdfUpdatedAt, maxDafaUpdatedAt, maxMetaUpdatedAt]
+            .filter(Boolean)
+            .sort()
+            .pop() || '';
+          return {
+            totalPdf,
+            maxPdfUpdatedAt,
+            totalDafa,
+            maxDafaUpdatedAt,
+            totalMeta,
+            maxMetaUpdatedAt,
+            totalUpdafaInventory,
+            maxUpdafaUpdatedAt,
+            totalSabdakosh,
+            maxSabdakoshUpdatedAt,
+            maxUpdatedAt,
+          };
+        });
+        return {
+          tursoConfigured: true,
+          source: 'turso',
+          fallbackUsed: false,
+          pdfSummaries: [],
+          dafaSummaries: [],
+          pdfMetadata: [],
+          deltaHead,
+        };
+      } catch {
+        // fall through to manifest fallback
+      }
+    }
+    const manifest = await readFallbackJsonFromGitHubOrLocal<SummaryShardManifest>(
+      'data/summary-shards/manifest.json'
+    );
+    const maxU = String(manifest?.updatedAt || '');
+    return {
+      tursoConfigured: isTursoConfigured(),
+      source: 'github',
+      fallbackUsed: true,
+      pdfSummaries: [],
+      dafaSummaries: [],
+      pdfMetadata: [],
+      deltaHead: {
+        totalPdf: Number(manifest?.totalPdf ?? 0),
+        maxPdfUpdatedAt: maxU,
+        totalDafa: Number(manifest?.totalDafa ?? 0),
+        maxDafaUpdatedAt: maxU,
+        totalMeta: Number(manifest?.totalMeta ?? 0),
+        maxMetaUpdatedAt: maxU,
+        totalUpdafaInventory: 0,
+        maxUpdafaUpdatedAt: '',
+        totalSabdakosh: 0,
+        maxSabdakoshUpdatedAt: '',
+        maxUpdatedAt: maxU,
+      },
+    };
+  }
 
   if (!isTursoConfigured()) {
     return readSummariesFallbackFromGitHub({
@@ -1349,7 +1900,9 @@ export async function readAllSummariesFromTurso(options?: {
       ...(totalDafas !== undefined ? { totalDafas, hasMore, nextOffset } : {}),
     };
   } catch (err) {
-    console.warn('[Turso read failed, falling back to GitHub data/*.json]', err);
+    if (!isTursoReadBlockedError(err)) {
+      console.warn('[Turso read failed, falling back to GitHub data/*.json]', err);
+    }
     return readSummariesFallbackFromGitHub({
       type,
       docId,
@@ -1363,23 +1916,56 @@ export async function readAllSummariesFromTurso(options?: {
 }
 
 export async function syncSummariesToGitHub(
-  commitMessage = 'Sync summaries & PDF metadata to data/summaries.json'
-): Promise<GitHubSyncResult> {
+  commitMessage = 'Sync summary shards & metadata to GitHub',
+  options?: {
+    touchedPdfPaths?: string[];
+    includeMonolithIfSmall?: boolean;
+  }
+): Promise<SyncSummaryShardsResult> {
   const all = await readAllSummariesFromTurso({ type: 'all' });
-  return commitJsonFileToGitHub(
-    'data/summaries.json',
-    {
-      updatedAt: new Date().toISOString(),
-      source: 'Turso LibSQL + Nepal Legal Portal',
-      totalPdfSummaries: all.pdfSummaries.length,
-      totalDafaSummaries: all.dafaSummaries.length,
-      totalPdfMetadata: all.pdfMetadata.length,
-      pdfSummaries: all.pdfSummaries,
-      dafaSummaries: all.dafaSummaries,
-      pdfMetadata: all.pdfMetadata,
-    },
-    commitMessage
-  );
+  const updatedAt = new Date().toISOString();
+  const dataset = buildSummaryShardsDataset({
+    pdfSummaries: all.pdfSummaries,
+    dafaSummaries: all.dafaSummaries,
+    pdfMetadata: all.pdfMetadata,
+    updatedAt,
+  });
+
+  // Only serialize monolithic data/summaries.json when explicitly allowed & still well below ~28MB
+  let monolithJson: string | null = null;
+  if (options?.includeMonolithIfSmall !== false) {
+    try {
+      const candidate = JSON.stringify({
+        updatedAt,
+        source: 'Turso LibSQL + Nepal Legal Portal',
+        totalPdfSummaries: all.pdfSummaries.length,
+        totalDafaSummaries: all.dafaSummaries.length,
+        totalPdfMetadata: all.pdfMetadata.length,
+        pdfSummaries: all.pdfSummaries,
+        dafaSummaries: all.dafaSummaries,
+        pdfMetadata: all.pdfMetadata,
+      });
+      if (Buffer.byteLength(candidate, 'utf8') <= 28 * 1024 * 1024) {
+        monolithJson = candidate;
+      }
+    } catch {
+      monolithJson = null;
+    }
+  }
+
+  writeSummaryShardsToLocalAndPublic(dataset, {
+    alsoWriteMonolithIfSmall: { serializedMonolith: monolithJson },
+  });
+
+  const { repo, branch } = getGitHubDataRepoConfig();
+  return syncSummaryShardsToGitHub({
+    repo,
+    branch,
+    dataset,
+    commitMessage,
+    touchedPdfPaths: options?.touchedPdfPaths,
+    monolithJsonIfEligible: monolithJson,
+  });
 }
 
 export async function syncPdfsToGitHub(
@@ -1387,7 +1973,7 @@ export async function syncPdfsToGitHub(
 ): Promise<GitHubSyncResult> {
   const all = await readAllSummariesFromTurso({ type: 'metadata' });
   const { repo, branch } = getGitHubDataRepoConfig();
-  return commitJsonFileToGitHub(
+  const pdfsRes = await commitJsonFileToGitHub(
     'data/pdfs.json',
     {
       updatedAt: new Date().toISOString(),
@@ -1399,6 +1985,18 @@ export async function syncPdfsToGitHub(
     },
     commitMessage
   );
+  try {
+    const { rebuildAndSavePdfVoiceIndex } = await import('./pdfVoiceIndexServer.js');
+    const built = rebuildAndSavePdfVoiceIndex(all.pdfMetadata as any[]);
+    await commitJsonFileToGitHub(
+      'data/pdf_voice_index.json',
+      built.index,
+      `Update folder-wise voice PDF index (${built.totalPdfs} PDFs)`
+    ).catch(() => null);
+  } catch {
+    // non-fatal
+  }
+  return pdfsRes;
 }
 
 function coerceIsoTimestamp(val: unknown, fallbackIso: string): string {
@@ -1771,10 +2369,20 @@ export async function upsertSummariesAndMetadataToTursoAndGitHub(params: {
   let githubSync: GitHubSyncResult | undefined;
   let pdfsGithubSync: GitHubSyncResult | undefined;
   if (!params.skipGitHubSync && allStmts.length > 0) {
+    const touchedPaths = Array.from(
+      new Set(
+        [
+          ...savedPdfs.map(p => p.pdfPath),
+          ...savedDafas.map(d => d.pdfPath),
+          ...savedMetadata.map(m => m.path),
+        ].filter(Boolean)
+      )
+    );
     try {
       githubSync = await syncSummariesToGitHub(
         params.commitMessage ||
-          `Update data/summaries.json (PDF: ${savedPdfs.length}, Dafa: ${savedDafas.length}, Meta: ${savedMetadata.length})`
+          `Update summary shards (PDF: ${savedPdfs.length}, Dafa: ${savedDafas.length}, Meta: ${savedMetadata.length})`,
+        { touchedPdfPaths: touchedPaths }
       );
       if (savedMetadata.length > 0) {
         pdfsGithubSync = await syncPdfsToGitHub(
@@ -1786,7 +2394,7 @@ export async function upsertSummariesAndMetadataToTursoAndGitHub(params: {
       const { repo, branch } = getGitHubDataRepoConfig();
       githubSync = {
         synced: false,
-        path: 'data/summaries.json',
+        path: 'data/summary-shards/manifest.json',
         repo,
         branch,
         error: ghErr?.message || 'GitHub सिंक असफल (Turso मा सेभ सुरक्षित छ)।',
@@ -1857,7 +2465,8 @@ export async function deleteSummaryOrMetadataFromTursoAndGitHub(params: {
   }
 
   const githubSync = await syncSummariesToGitHub(
-    `Delete ${params.targetType} (${docId || pdfPath}) from data/summaries.json`
+    `Delete ${params.targetType} (${docId || pdfPath}) from summary shards`,
+    { touchedPdfPaths: pdfPath ? [pdfPath] : undefined }
   );
   let pdfsGithubSync: GitHubSyncResult | undefined;
   if (params.targetType === 'metadata' || params.targetType === 'pdf_all') {
@@ -2288,7 +2897,9 @@ export async function readUpdafaInventoryFromTurso(): Promise<{
         return { tursoConfigured: true, source: 'turso', records };
       }
     } catch (err) {
-      console.warn('[Turso updafa_inventory read failed, falling back]', err);
+      if (!isTursoReadBlockedError(err)) {
+        console.warn('[Turso updafa_inventory read failed, falling back]', err);
+      }
     }
   }
 
@@ -2518,7 +3129,7 @@ export async function getUserGeminiKeyStatus(
   if (isTursoConfigured()) {
     const client = await ensureTursoSchema();
     const rs = await client.execute({
-      sql: `SELECT key_hint, preferred_model, preferred_vertexai FROM user_gemini_keys WHERE uid = ? OR LOWER(email) = ? LIMIT 1`,
+      sql: `SELECT key_hint, preferred_model, preferred_vertexai FROM user_gemini_keys WHERE uid = ? OR LOWER(email) = ? ORDER BY updated_at DESC LIMIT 1`,
       args: [cleanUid, cleanEmail],
     });
     const row = rs.rows[0];
@@ -2559,7 +3170,7 @@ export async function getUserSavedGeminiKeySecret(
   if (isTursoConfigured()) {
     const client = await ensureTursoSchema();
     const rs = await client.execute({
-      sql: `SELECT encrypted_key, preferred_model, preferred_vertexai FROM user_gemini_keys WHERE uid = ? OR LOWER(email) = ? LIMIT 1`,
+      sql: `SELECT encrypted_key, preferred_model, preferred_vertexai FROM user_gemini_keys WHERE uid = ? OR LOWER(email) = ? ORDER BY updated_at DESC LIMIT 1`,
       args: [cleanUid, cleanEmail],
     });
     const row = rs.rows[0];
@@ -2612,6 +3223,12 @@ export async function saveUserGeminiKey(params: {
 
   if (isTursoConfigured()) {
     const client = await ensureTursoSchema();
+    if (cleanEmail) {
+      await client.execute({
+        sql: `DELETE FROM user_gemini_keys WHERE LOWER(email) = ? AND uid != ?`,
+        args: [cleanEmail, cleanUid],
+      });
+    }
     await client.execute({
       sql: `INSERT INTO user_gemini_keys (
         uid, email, encrypted_key, key_hint, preferred_model, preferred_vertexai, created_at, updated_at
@@ -2636,6 +3253,13 @@ export async function saveUserGeminiKey(params: {
     });
   } else {
     const localMap = readLocalUserKeysMap();
+    if (cleanEmail) {
+      for (const [k, v] of Object.entries(localMap)) {
+        if (k !== cleanUid && normalizeEmail(v.email) === cleanEmail) {
+          delete localMap[k];
+        }
+      }
+    }
     localMap[cleanUid] = {
       uid: cleanUid,
       email: cleanEmail,
@@ -2667,18 +3291,1040 @@ export async function deleteUserGeminiKey(
 
   if (isTursoConfigured()) {
     const client = await ensureTursoSchema();
-    await client.execute({
-      sql: `DELETE FROM user_gemini_keys WHERE uid = ? OR LOWER(email) = ?`,
-      args: [cleanUid, cleanEmail],
-    });
+    const conditions: string[] = [];
+    const args: string[] = [];
+    if (cleanUid) {
+      conditions.push('uid = ?');
+      args.push(cleanUid);
+    }
+    if (cleanEmail) {
+      conditions.push('LOWER(email) = ?');
+      args.push(cleanEmail);
+    }
+    if (conditions.length > 0) {
+      await client.execute({
+        sql: `DELETE FROM user_gemini_keys WHERE ${conditions.join(' OR ')}`,
+        args,
+      });
+    }
   } else {
     const localMap = readLocalUserKeysMap();
-    delete localMap[cleanUid];
-    for (const [k, v] of Object.entries(localMap)) {
-      if (normalizeEmail(v.email) === cleanEmail) {
-        delete localMap[k];
+    if (cleanUid) delete localMap[cleanUid];
+    if (cleanEmail) {
+      for (const [k, v] of Object.entries(localMap)) {
+        if (normalizeEmail(v.email) === cleanEmail) {
+          delete localMap[k];
+        }
       }
     }
     writeLocalUserKeysMap(localMap);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Sabdakosh Dictionary Store (Turso + data/sabdakosh.json + GitHub Sync)
+// ---------------------------------------------------------------------------
+
+function rowToSabdakoshEntry(row: Record<string, any>): SabdakoshEntry {
+  let examples: string[] = [];
+  try {
+    const raw = String(row.examples_json || '[]');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      examples = parsed.map(String);
+    }
+  } catch {
+    examples = [];
+  }
+
+  return {
+    id: String(row.id || ''),
+    word: String(row.word || ''),
+    romanized: row.romanized ? String(row.romanized) : undefined,
+    englishTerm: row.english_term ? String(row.english_term) : undefined,
+    meaningNepali: String(row.meaning_nepali || ''),
+    category: row.category ? String(row.category) : undefined,
+    referenceLaw: row.reference_law ? String(row.reference_law) : undefined,
+    pdfName: row.pdf_name ? String(row.pdf_name) : undefined,
+    pdfPath: row.pdf_path ? String(row.pdf_path) : undefined,
+    page: row.page ? String(row.page) : undefined,
+    examples,
+    updatedByUid: row.updated_by_uid ? String(row.updated_by_uid) : undefined,
+    createdAt: row.created_at ? String(row.created_at) : undefined,
+    updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+  };
+}
+
+export async function readSabdakoshFromTurso(options?: {
+  tursoOnly?: boolean;
+  metaOnly?: boolean;
+  limit?: number;
+  offset?: number;
+}): Promise<{
+  tursoConfigured: boolean;
+  source: 'turso' | 'github';
+  totalEntries: number;
+  latestUpdatedAt?: string;
+  hasMore?: boolean;
+  nextOffset?: number | null;
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+  entries: SabdakoshEntry[];
+}> {
+  const hasLimit = typeof options?.limit === 'number' && Number.isFinite(options.limit);
+  const hasOffset = typeof options?.offset === 'number' && Number.isFinite(options.offset);
+  const isPaginated = hasLimit || hasOffset;
+  const pageLimit = isPaginated
+    ? Math.min(5000, Math.max(100, Math.floor(Number(options?.limit) || 3500)))
+    : 0;
+  const pageOffset = isPaginated
+    ? Math.max(0, Math.floor(Number(options?.offset) || 0))
+    : 0;
+
+  if (options?.metaOnly) {
+    if (isTursoConfigured()) {
+      try {
+        const metaRs = await runTursoRead(client =>
+          client.execute(
+            `SELECT COUNT(*) AS cnt, MAX(updated_at) AS max_updated_at FROM sabdakosh_entries`
+          )
+        );
+        const totalEntries = Number((metaRs.rows[0] as any)?.cnt || 0);
+        const latestUpdatedAt = String((metaRs.rows[0] as any)?.max_updated_at || '');
+        if (totalEntries > 0 || options?.tursoOnly) {
+          return {
+            tursoConfigured: true,
+            source: 'turso',
+            totalEntries,
+            latestUpdatedAt,
+            hasMore: false,
+            nextOffset: null,
+            entries: [],
+          };
+        }
+      } catch (err) {
+        if (!isTursoReadBlockedError(err)) {
+          console.warn('[Turso sabdakosh metaOnly read failed]', err);
+        }
+        if (options?.tursoOnly) {
+          return {
+            tursoConfigured: true,
+            source: 'turso',
+            totalEntries: 0,
+            latestUpdatedAt: '',
+            hasMore: false,
+            nextOffset: null,
+            entries: [],
+          };
+        }
+      }
+    }
+    if (options?.tursoOnly) {
+      return {
+        tursoConfigured: false,
+        source: 'github',
+        totalEntries: 0,
+        latestUpdatedAt: '',
+        hasMore: false,
+        nextOffset: null,
+        entries: [],
+      };
+    }
+    const fallback = await readFallbackJsonFromGitHubOrLocal<SabdakoshDataset>('data/sabdakosh.json');
+    const fallbackEntries = Array.isArray(fallback?.entries) ? fallback.entries : [];
+    return {
+      tursoConfigured: isTursoConfigured(),
+      source: 'github',
+      totalEntries: fallbackEntries.length,
+      latestUpdatedAt: fallback?.updatedAt || '',
+      hasMore: false,
+      nextOffset: null,
+      entries: [],
+    };
+  }
+
+  if (options?.tursoOnly) {
+    if (!isTursoConfigured()) {
+      return {
+        tursoConfigured: false,
+        source: 'github',
+        totalEntries: 0,
+        hasMore: false,
+        nextOffset: null,
+        entries: [],
+      };
+    }
+    try {
+      if (isPaginated) {
+        const [countRs, rs] = await Promise.all([
+          runTursoRead(client =>
+            client.execute(`SELECT COUNT(*) AS cnt FROM sabdakosh_entries`)
+          ),
+          runTursoRead(client =>
+            client.execute({
+              sql: `SELECT * FROM sabdakosh_entries ORDER BY rowid ASC LIMIT ? OFFSET ?`,
+              args: [pageLimit, pageOffset],
+            })
+          ),
+        ]);
+        const totalEntries = Number((countRs.rows[0] as any)?.cnt || 0);
+        const tursoEntries = hydrateSabdakoshEntries(
+          rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+        );
+        const consumed = pageOffset + tursoEntries.length;
+        const hasMore = tursoEntries.length > 0 && consumed < totalEntries;
+        return {
+          tursoConfigured: true,
+          source: 'turso',
+          totalEntries,
+          hasMore,
+          nextOffset: hasMore ? consumed : null,
+          sourcePdfName: tursoEntries[0]?.pdfName,
+          sourcePdfPath: tursoEntries[0]?.pdfPath,
+          entries: tursoEntries,
+        };
+      }
+
+      const rs = await runTursoRead(client =>
+        client.execute(`SELECT * FROM sabdakosh_entries ORDER BY word ASC`)
+      );
+      const tursoEntries = hydrateSabdakoshEntries(
+        rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+      );
+      return {
+        tursoConfigured: true,
+        source: 'turso',
+        totalEntries: tursoEntries.length,
+        hasMore: false,
+        nextOffset: null,
+        sourcePdfName: tursoEntries[0]?.pdfName,
+        sourcePdfPath: tursoEntries[0]?.pdfPath,
+        entries: tursoEntries,
+      };
+    } catch (err) {
+      if (!isTursoReadBlockedError(err)) {
+        console.warn('[Turso sabdakosh tursoOnly read failed]', err);
+      }
+      return {
+        tursoConfigured: true,
+        source: 'turso',
+        totalEntries: 0,
+        hasMore: false,
+        nextOffset: null,
+        entries: [],
+      };
+    }
+  }
+
+  if (isPaginated && isTursoConfigured()) {
+    try {
+      const [countRs, rs] = await Promise.all([
+        runTursoRead(client =>
+          client.execute(`SELECT COUNT(*) AS cnt FROM sabdakosh_entries`)
+        ),
+        runTursoRead(client =>
+          client.execute({
+            sql: `SELECT * FROM sabdakosh_entries ORDER BY rowid ASC LIMIT ? OFFSET ?`,
+            args: [pageLimit, pageOffset],
+          })
+        ),
+      ]);
+      const totalEntries = Number((countRs.rows[0] as any)?.cnt || 0);
+      if (totalEntries > 0) {
+        const tursoEntries = hydrateSabdakoshEntries(
+          rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+        );
+        const consumed = pageOffset + tursoEntries.length;
+        const hasMore = tursoEntries.length > 0 && consumed < totalEntries;
+        return {
+          tursoConfigured: true,
+          source: 'turso',
+          totalEntries,
+          hasMore,
+          nextOffset: hasMore ? consumed : null,
+          sourcePdfName: tursoEntries[0]?.pdfName,
+          sourcePdfPath: tursoEntries[0]?.pdfPath,
+          entries: tursoEntries,
+        };
+      }
+    } catch (err) {
+      if (!isTursoReadBlockedError(err)) {
+        console.warn('[Turso sabdakosh paginated read failed, falling back to JSON]', err);
+      }
+    }
+  }
+
+  const fallback = await readFallbackJsonFromGitHubOrLocal<SabdakoshDataset>('data/sabdakosh.json');
+  const fallbackEntries = hydrateSabdakoshEntries(
+    Array.isArray(fallback?.entries) ? fallback.entries : []
+  );
+
+  if (isTursoConfigured()) {
+    try {
+      const rs = await runTursoRead(client =>
+        client.execute(`SELECT * FROM sabdakosh_entries ORDER BY word ASC`)
+      );
+      const tursoEntries = hydrateSabdakoshEntries(
+        rs.rows.map(r => rowToSabdakoshEntry(r as Record<string, any>))
+      );
+      if (tursoEntries.length > 0) {
+        const mergedById = new Map<string, SabdakoshEntry>();
+        for (const f of fallbackEntries) {
+          if (f?.id) mergedById.set(f.id, f);
+        }
+        for (const t of tursoEntries) {
+          if (t?.id) mergedById.set(t.id, t);
+        }
+        const entries = Array.from(mergedById.values());
+        return {
+          tursoConfigured: true,
+          source: 'turso',
+          totalEntries: entries.length,
+          hasMore: false,
+          nextOffset: null,
+          sourcePdfName: tursoEntries[0]?.pdfName || fallback?.sourcePdfName,
+          sourcePdfPath: tursoEntries[0]?.pdfPath || fallback?.sourcePdfPath,
+          entries,
+        };
+      }
+    } catch (err) {
+      if (!isTursoReadBlockedError(err)) {
+        console.warn('[Turso sabdakosh read failed, falling back to JSON]', err);
+      }
+    }
+  }
+
+  const slicedFallback = isPaginated
+    ? fallbackEntries.slice(pageOffset, pageOffset + pageLimit)
+    : fallbackEntries;
+  const fallbackConsumed = pageOffset + slicedFallback.length;
+  const fallbackHasMore =
+    isPaginated && slicedFallback.length > 0 && fallbackConsumed < fallbackEntries.length;
+
+  return {
+    tursoConfigured: isTursoConfigured(),
+    source: 'github',
+    totalEntries: fallbackEntries.length,
+    hasMore: fallbackHasMore,
+    nextOffset: fallbackHasMore ? fallbackConsumed : null,
+    sourcePdfName: fallback?.sourcePdfName,
+    sourcePdfPath: fallback?.sourcePdfPath,
+    entries: slicedFallback,
+  };
+}
+
+export async function upsertSabdakoshEntriesToTursoAndGitHub(
+  rawEntries: Partial<SabdakoshEntry>[],
+  options?: {
+    sourcePdfName?: string;
+    sourcePdfPath?: string;
+    updatedByUid?: string;
+    skipGitHubSync?: boolean;
+    commitMessage?: string;
+  }
+): Promise<{
+  savedCount: number;
+  totalEntries: number;
+  githubSync?: GitHubSyncResult;
+}> {
+  const nowIso = new Date().toISOString();
+  const normalized: SabdakoshEntry[] = [];
+
+  for (const item of rawEntries) {
+    const rawWord = String(item.word || '').trim();
+    if (!rawWord) continue;
+    const cleanWord = clampStr(rawWord, 200);
+    const cleanMeaning = String(item.meaningNepali || '').trim();
+    if (!cleanMeaning) continue;
+
+    const id = item.id && item.id.trim()
+      ? clampStr(item.id.trim(), 120)
+      : `sab_${crypto.createHash('sha256').update(cleanWord).digest('hex').slice(0, 16)}`;
+
+    normalized.push({
+      id,
+      word: cleanWord,
+      romanized: item.romanized ? clampStr(item.romanized, 200) : undefined,
+      englishTerm: item.englishTerm ? clampStr(item.englishTerm, 200) : undefined,
+      meaningNepali: cleanMeaning,
+      category: item.category ? clampStr(item.category, 120) : undefined,
+      referenceLaw: item.referenceLaw ? clampStr(item.referenceLaw, 300) : undefined,
+      pdfName: item.pdfName ? clampStr(item.pdfName, 300) : options?.sourcePdfName,
+      pdfPath: item.pdfPath ? clampStr(item.pdfPath, 500) : options?.sourcePdfPath,
+      page: item.page ? clampStr(item.page, 40) : undefined,
+      examples: Array.isArray(item.examples) ? item.examples.map(s => clampStr(s, 400)) : [],
+      updatedByUid: item.updatedByUid || options?.updatedByUid || '',
+      createdAt: item.createdAt || nowIso,
+      updatedAt: nowIso,
+    });
+  }
+
+  if (normalized.length === 0) {
+    const current = await readSabdakoshFromTurso();
+    return { savedCount: 0, totalEntries: current.totalEntries };
+  }
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    const stmts: InStatement[] = normalized.map(e => ({
+      sql: `INSERT INTO sabdakosh_entries (
+              id, word, romanized, english_term, meaning_nepali,
+              category, reference_law, pdf_name, pdf_path, page,
+              examples_json, updated_by_uid, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              word = excluded.word,
+              romanized = excluded.romanized,
+              english_term = excluded.english_term,
+              meaning_nepali = excluded.meaning_nepali,
+              category = excluded.category,
+              reference_law = excluded.reference_law,
+              pdf_name = CASE WHEN excluded.pdf_name != '' THEN excluded.pdf_name ELSE sabdakosh_entries.pdf_name END,
+              pdf_path = CASE WHEN excluded.pdf_path != '' THEN excluded.pdf_path ELSE sabdakosh_entries.pdf_path END,
+              page = excluded.page,
+              examples_json = excluded.examples_json,
+              updated_by_uid = excluded.updated_by_uid,
+              updated_at = excluded.updated_at`,
+      args: [
+        e.id,
+        e.word,
+        e.romanized || '',
+        e.englishTerm || '',
+        e.meaningNepali,
+        e.category || '',
+        e.referenceLaw || '',
+        e.pdfName || '',
+        e.pdfPath || '',
+        e.page || '',
+        JSON.stringify(e.examples || []),
+        e.updatedByUid || '',
+        e.createdAt || nowIso,
+        e.updatedAt || nowIso,
+      ],
+    }));
+
+    const CHUNK = 40;
+    for (let i = 0; i < stmts.length; i += CHUNK) {
+      await client.batch(stmts.slice(i, i + CHUNK), 'write');
+    }
+  }
+
+  // Merge with existing fallback JSON to preserve all entries
+  const existing = await readSabdakoshFromTurso();
+  const entryMap = new Map<string, SabdakoshEntry>();
+  for (const prev of existing.entries) {
+    if (prev?.id) entryMap.set(prev.id, prev);
+    else if (prev?.word) entryMap.set(`w_${prev.word}`, prev);
+  }
+  for (const next of normalized) {
+    entryMap.set(next.id, next);
+  }
+
+  const allEntries = Array.from(entryMap.values()).map(dehydrateSabdakoshEntryForStorage);
+
+  const dataset: SabdakoshDataset = {
+    updatedAt: nowIso,
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: allEntries.length,
+    sourcePdfName: options?.sourcePdfName || existing.sourcePdfName || 'भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
+    sourcePdfPath:
+      options?.sourcePdfPath ||
+      existing.sourcePdfPath ||
+      'pdfs/१०. कानुनी संगालो/१०.३. भूमि शब्दकोश २०७७/भूमि शब्दकोश(तेस्रो संसोधन २०७७), २०७०-१०-०१.pdf',
+    entries: allEntries,
+  };
+
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/sabdakosh.json',
+      dataset,
+      options?.commitMessage ||
+        `Update data/sabdakosh.json (${allEntries.length} words synced with Turso)`
+    );
+  }
+
+  return {
+    savedCount: normalized.length,
+    totalEntries: allEntries.length,
+    githubSync,
+  };
+}
+
+export async function deleteSabdakoshEntryFromTursoAndGitHub(
+  id: string,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{ deleted: boolean; totalEntries: number; githubSync?: GitHubSyncResult }> {
+  const cleanId = clampStr(id, 120);
+  if (!cleanId) return { deleted: false, totalEntries: 0 };
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `DELETE FROM sabdakosh_entries WHERE id = ?`,
+      args: [cleanId],
+    });
+  }
+
+  const existing = await readSabdakoshFromTurso();
+  const nextEntries = existing.entries
+    .filter(e => e.id !== cleanId)
+    .map(dehydrateSabdakoshEntryForStorage);
+
+  const dataset: SabdakoshDataset = {
+    updatedAt: new Date().toISOString(),
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: nextEntries.length,
+    sourcePdfName: existing.sourcePdfName,
+    sourcePdfPath: existing.sourcePdfPath,
+    entries: nextEntries,
+  };
+
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/sabdakosh.json',
+      dataset,
+      `Delete entry ${cleanId} from data/sabdakosh.json (${nextEntries.length} remaining)`
+    );
+  }
+
+  return { deleted: true, totalEntries: nextEntries.length, githubSync };
+}
+
+export async function syncSabdakoshToGitHub(
+  commitMessage?: string
+): Promise<GitHubSyncResult> {
+  const current = await readSabdakoshFromTurso();
+  const storageEntries = current.entries.map(dehydrateSabdakoshEntryForStorage);
+  const dataset: SabdakoshDataset = {
+    updatedAt: new Date().toISOString(),
+    source: 'Turso LibSQL + Nepal Legal Portal Sabdakosh Store',
+    totalEntries: storageEntries.length,
+    sourcePdfName: current.sourcePdfName,
+    sourcePdfPath: current.sourcePdfPath,
+    entries: storageEntries,
+  };
+  mirrorJsonToLocalAndPublic('data/sabdakosh.json', JSON.stringify(dataset));
+  return commitJsonFileToGitHub(
+    'data/sabdakosh.json',
+    dataset,
+    commitMessage || `Sync data/sabdakosh.json to GitHub (${storageEntries.length} dictionary entries)`
+  );
+}
+
+// ============================================================================
+// Search & Voice QA Logs + Self-Learning Rules (Turso + GitHub)
+// ============================================================================
+
+export interface PersistedSearchLearningRule {
+  id: string;
+  kind: 'synonym' | 'boost' | 'demote';
+  labelNe: string;
+  romanAlias?: string;
+  devaTarget?: string;
+  patternNorm: string;
+  queryTokens: string[];
+  targetPdfPath?: string;
+  targetPdfName?: string;
+  targetSectionId?: string;
+  weightDelta: number;
+  createdBy: 'user-feedback' | 'auto-rule' | 'admin';
+  createdAt: string;
+  hitCount: number;
+  enabled: boolean;
+}
+
+export interface PersistedSearchQaLog {
+  id: string;
+  timestamp: string;
+  source: 'voice' | 'quickfinder' | 'folder' | 'card' | 'benchmark';
+  query: string;
+  normalizedQuery: string;
+  scopeBadge: string;
+  matchedPdfPath?: string;
+  matchedPdfName?: string;
+  matchedSection?: string;
+  matchedUpdafa?: string;
+  itemCount: number;
+  autoScore: number;
+  status: 'good' | 'fair' | 'weak' | 'failed';
+  diagnosticNe: string;
+  unmappedRomanTokens: string[];
+  userRating: 'good' | 'bad' | null;
+  correction?: {
+    expectedPdfPath?: string;
+    expectedPdfName?: string;
+    expectedSection?: string;
+    addedSynonyms?: Array<{ roman: string; deva: string }>;
+    note?: string;
+  };
+  improvedAfterFix?: boolean;
+}
+
+function sanitizeLearningRuleInput(raw: Partial<PersistedSearchLearningRule>): PersistedSearchLearningRule | null {
+  const kindRaw = String(raw?.kind || '').trim();
+  const kind: PersistedSearchLearningRule['kind'] =
+    kindRaw === 'synonym' || kindRaw === 'boost' || kindRaw === 'demote' ? kindRaw : 'boost';
+  const id = clampStr(String(raw?.id || '').trim() || `rule_${Date.now().toString(36)}`, 120);
+  if (!id) return null;
+
+  const createdByRaw = String(raw?.createdBy || 'admin').trim();
+  const createdBy: PersistedSearchLearningRule['createdBy'] =
+    createdByRaw === 'user-feedback' || createdByRaw === 'auto-rule' || createdByRaw === 'admin'
+      ? createdByRaw
+      : 'admin';
+
+  const queryTokens = Array.isArray(raw?.queryTokens)
+    ? raw.queryTokens
+        .map(t => clampStr(String(t || '').trim(), 80))
+        .filter(Boolean)
+        .slice(0, 16)
+    : [];
+
+  const rawDelta = Number(raw?.weightDelta ?? 0);
+  const weightDelta = Number.isFinite(rawDelta)
+    ? Math.max(-500, Math.min(500, Math.round(rawDelta)))
+    : 0;
+
+  return {
+    id,
+    kind,
+    labelNe: clampStr(String(raw?.labelNe || 'सुधार नियम'), 240),
+    romanAlias: raw?.romanAlias ? clampStr(String(raw.romanAlias).trim().toLowerCase(), 120) : undefined,
+    devaTarget: raw?.devaTarget ? clampStr(String(raw.devaTarget).trim(), 120) : undefined,
+    patternNorm: clampStr(String(raw?.patternNorm || '').trim(), 240),
+    queryTokens,
+    targetPdfPath: raw?.targetPdfPath ? clampStr(String(raw.targetPdfPath).trim(), 500) : undefined,
+    targetPdfName: raw?.targetPdfName ? clampStr(String(raw.targetPdfName).trim(), 300) : undefined,
+    targetSectionId: raw?.targetSectionId ? clampStr(String(raw.targetSectionId).trim(), 80) : undefined,
+    weightDelta,
+    createdBy,
+    createdAt: clampStr(String(raw?.createdAt || new Date().toISOString()), 64),
+    hitCount: Math.max(0, Math.round(Number(raw?.hitCount ?? 0) || 0)),
+    enabled: raw?.enabled !== false,
+  };
+}
+
+export async function readSearchLearningRulesFromTurso(): Promise<{
+  tursoConfigured: boolean;
+  rules: PersistedSearchLearningRule[];
+}> {
+  if (isTursoConfigured()) {
+    try {
+      const rows = await runTursoRead(async client => {
+        const rs = await client.execute(
+          `SELECT id, kind, label_ne, roman_alias, deva_target, pattern_norm,
+                  query_tokens_json, target_pdf_path, target_pdf_name, target_section_id,
+                  weight_delta, created_by, hit_count, enabled, created_at
+           FROM search_learning_rules
+           ORDER BY created_at DESC`
+        );
+        return rs.rows;
+      });
+
+      const rules: PersistedSearchLearningRule[] = [];
+      for (const r of rows) {
+        let qTokens: string[] = [];
+        try {
+          const parsed = JSON.parse(String(r.query_tokens_json || '[]'));
+          if (Array.isArray(parsed)) qTokens = parsed.map(x => String(x || '')).filter(Boolean);
+        } catch {
+          qTokens = [];
+        }
+        const sanitized = sanitizeLearningRuleInput({
+          id: String(r.id || ''),
+          kind: String(r.kind || 'boost') as PersistedSearchLearningRule['kind'],
+          labelNe: String(r.label_ne || ''),
+          romanAlias: String(r.roman_alias || '') || undefined,
+          devaTarget: String(r.deva_target || '') || undefined,
+          patternNorm: String(r.pattern_norm || ''),
+          queryTokens: qTokens,
+          targetPdfPath: String(r.target_pdf_path || '') || undefined,
+          targetPdfName: String(r.target_pdf_name || '') || undefined,
+          targetSectionId: String(r.target_section_id || '') || undefined,
+          weightDelta: Number(r.weight_delta ?? 0),
+          createdBy: String(r.created_by || 'admin') as PersistedSearchLearningRule['createdBy'],
+          createdAt: String(r.created_at || ''),
+          hitCount: Number(r.hit_count ?? 0),
+          enabled: Number(r.enabled ?? 1) === 1,
+        });
+        if (sanitized) rules.push(sanitized);
+      }
+
+      if (rules.length > 0) {
+        return { tursoConfigured: true, rules };
+      }
+    } catch {
+      // fall through to GitHub/local JSON fallback
+    }
+  }
+
+  const fallback = await readFallbackJsonFromGitHubOrLocal<{
+    rules?: PersistedSearchLearningRule[];
+  }>('data/search_learning_rules.json');
+  const fallbackRules = Array.isArray(fallback?.rules)
+    ? (fallback!.rules
+        .map(r => sanitizeLearningRuleInput(r))
+        .filter(Boolean) as PersistedSearchLearningRule[])
+    : [];
+
+  return {
+    tursoConfigured: isTursoConfigured(),
+    rules: fallbackRules,
+  };
+}
+
+export async function syncSearchLearningRulesToGitHub(
+  commitMessage?: string
+): Promise<GitHubSyncResult> {
+  const current = await readSearchLearningRulesFromTurso();
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    totalRules: current.rules.length,
+    rules: current.rules,
+  };
+  return commitJsonFileToGitHub(
+    'data/search_learning_rules.json',
+    payload,
+    commitMessage || `Sync ${current.rules.length} search self-learning rules to GitHub`
+  );
+}
+
+export async function upsertSearchLearningRuleToTursoAndGitHub(
+  rawRule: Partial<PersistedSearchLearningRule>,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{
+  rule: PersistedSearchLearningRule | null;
+  totalRules: number;
+  githubSync?: GitHubSyncResult;
+}> {
+  const clean = sanitizeLearningRuleInput(rawRule);
+  if (!clean) {
+    const cur = await readSearchLearningRulesFromTurso();
+    return { rule: null, totalRules: cur.rules.length };
+  }
+  const nowIso = new Date().toISOString();
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `INSERT INTO search_learning_rules (
+              id, kind, label_ne, roman_alias, deva_target, pattern_norm,
+              query_tokens_json, target_pdf_path, target_pdf_name, target_section_id,
+              weight_delta, created_by, hit_count, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              kind = excluded.kind,
+              label_ne = excluded.label_ne,
+              roman_alias = excluded.roman_alias,
+              deva_target = excluded.deva_target,
+              pattern_norm = excluded.pattern_norm,
+              query_tokens_json = excluded.query_tokens_json,
+              target_pdf_path = excluded.target_pdf_path,
+              target_pdf_name = excluded.target_pdf_name,
+              target_section_id = excluded.target_section_id,
+              weight_delta = excluded.weight_delta,
+              hit_count = MAX(search_learning_rules.hit_count, excluded.hit_count),
+              enabled = excluded.enabled,
+              updated_at = excluded.updated_at`,
+      args: [
+        clean.id,
+        clean.kind,
+        clean.labelNe,
+        clean.romanAlias || '',
+        clean.devaTarget || '',
+        clean.patternNorm,
+        JSON.stringify(clean.queryTokens || []),
+        clean.targetPdfPath || '',
+        clean.targetPdfName || '',
+        clean.targetSectionId || '',
+        clean.weightDelta,
+        clean.createdBy,
+        clean.hitCount,
+        clean.enabled ? 1 : 0,
+        clean.createdAt || nowIso,
+        nowIso,
+      ],
+    });
+  }
+
+  let githubSync: GitHubSyncResult | undefined;
+  const current = await readSearchLearningRulesFromTurso();
+  const mergedMap = new Map<string, PersistedSearchLearningRule>();
+  for (const r of current.rules) mergedMap.set(r.id, r);
+  mergedMap.set(clean.id, clean);
+  const allRules = Array.from(mergedMap.values()).sort((a, b) =>
+    String(b.createdAt || '').localeCompare(String(a.createdAt || ''))
+  );
+  const payload = {
+    updatedAt: nowIso,
+    totalRules: allRules.length,
+    rules: allRules,
+  };
+  mirrorJsonToLocalAndPublic('data/search_learning_rules.json', `${JSON.stringify(payload, null, 2)}\n`);
+
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/search_learning_rules.json',
+      payload,
+      `Update data/search_learning_rules.json (${allRules.length} rules)`
+    );
+  }
+
+  return { rule: clean, totalRules: allRules.length, githubSync };
+}
+
+export async function deleteSearchLearningRuleFromTursoAndGitHub(
+  ruleId: string,
+  options?: { skipGitHubSync?: boolean }
+): Promise<{ deleted: boolean; totalRules: number; githubSync?: GitHubSyncResult }> {
+  const cleanId = clampStr(String(ruleId || '').trim(), 120);
+  if (!cleanId) {
+    const cur = await readSearchLearningRulesFromTurso();
+    return { deleted: false, totalRules: cur.rules.length };
+  }
+
+  if (isTursoConfigured()) {
+    const client = await ensureTursoSchema();
+    await client.execute({
+      sql: `DELETE FROM search_learning_rules WHERE id = ?`,
+      args: [cleanId],
+    });
+  }
+
+  const current = await readSearchLearningRulesFromTurso();
+  const nextRules = current.rules.filter(r => r.id !== cleanId);
+  const payload = {
+    updatedAt: new Date().toISOString(),
+    totalRules: nextRules.length,
+    rules: nextRules,
+  };
+  mirrorJsonToLocalAndPublic('data/search_learning_rules.json', `${JSON.stringify(payload, null, 2)}\n`);
+
+  let githubSync: GitHubSyncResult | undefined;
+  if (!options?.skipGitHubSync) {
+    githubSync = await commitJsonFileToGitHub(
+      'data/search_learning_rules.json',
+      payload,
+      `Remove learning rule ${cleanId} (${nextRules.length} remaining)`
+    );
+  }
+
+  return { deleted: true, totalRules: nextRules.length, githubSync };
+}
+
+function sanitizeQaLogInput(raw: Partial<PersistedSearchQaLog>): PersistedSearchQaLog | null {
+  const query = clampStr(String(raw?.query || '').trim(), 400);
+  if (!query) return null;
+
+  const id = clampStr(String(raw?.id || '').trim() || `qa_${Date.now().toString(36)}`, 120);
+  const sourceRaw = String(raw?.source || 'quickfinder').trim();
+  const source: PersistedSearchQaLog['source'] =
+    sourceRaw === 'voice' ||
+    sourceRaw === 'quickfinder' ||
+    sourceRaw === 'folder' ||
+    sourceRaw === 'card' ||
+    sourceRaw === 'benchmark'
+      ? sourceRaw
+      : 'quickfinder';
+
+  const statusRaw = String(raw?.status || 'fair').trim();
+  const status: PersistedSearchQaLog['status'] =
+    statusRaw === 'good' || statusRaw === 'fair' || statusRaw === 'weak' || statusRaw === 'failed'
+      ? statusRaw
+      : 'fair';
+
+  const ratingRaw = raw?.userRating;
+  const userRating: PersistedSearchQaLog['userRating'] =
+    ratingRaw === 'good' || ratingRaw === 'bad' ? ratingRaw : null;
+
+  const autoScore = Math.max(0, Math.min(100, Math.round(Number(raw?.autoScore ?? 0) || 0)));
+  const itemCount = Math.max(0, Math.min(500, Math.round(Number(raw?.itemCount ?? 0) || 0)));
+
+  const unmappedRomanTokens = Array.isArray(raw?.unmappedRomanTokens)
+    ? raw.unmappedRomanTokens.map(t => clampStr(String(t || ''), 60)).filter(Boolean).slice(0, 12)
+    : [];
+
+  let correction: PersistedSearchQaLog['correction'] = undefined;
+  if (raw?.correction && typeof raw.correction === 'object') {
+    correction = {
+      expectedPdfPath: raw.correction.expectedPdfPath
+        ? clampStr(String(raw.correction.expectedPdfPath), 500)
+        : undefined,
+      expectedPdfName: raw.correction.expectedPdfName
+        ? clampStr(String(raw.correction.expectedPdfName), 300)
+        : undefined,
+      expectedSection: raw.correction.expectedSection
+        ? clampStr(String(raw.correction.expectedSection), 80)
+        : undefined,
+      note: raw.correction.note ? clampStr(String(raw.correction.note), 300) : undefined,
+      addedSynonyms: Array.isArray(raw.correction.addedSynonyms)
+        ? raw.correction.addedSynonyms
+            .map(s => ({
+              roman: clampStr(String(s?.roman || '').trim().toLowerCase(), 80),
+              deva: clampStr(String(s?.deva || '').trim(), 80),
+            }))
+            .filter(s => s.roman && s.deva)
+            .slice(0, 8)
+        : undefined,
+    };
+  }
+
+  return {
+    id,
+    timestamp: clampStr(String(raw?.timestamp || new Date().toISOString()), 64),
+    source,
+    query,
+    normalizedQuery: clampStr(String(raw?.normalizedQuery || ''), 400),
+    scopeBadge: clampStr(String(raw?.scopeBadge || 'सबै PDF'), 160),
+    matchedPdfPath: raw?.matchedPdfPath ? clampStr(String(raw.matchedPdfPath), 500) : undefined,
+    matchedPdfName: raw?.matchedPdfName ? clampStr(String(raw.matchedPdfName), 300) : undefined,
+    matchedSection: raw?.matchedSection ? clampStr(String(raw.matchedSection), 200) : undefined,
+    matchedUpdafa: raw?.matchedUpdafa ? clampStr(String(raw.matchedUpdafa), 120) : undefined,
+    itemCount,
+    autoScore,
+    status,
+    diagnosticNe: clampStr(String(raw?.diagnosticNe || ''), 400),
+    unmappedRomanTokens,
+    userRating,
+    correction,
+    improvedAfterFix: Boolean(raw?.improvedAfterFix),
+  };
+}
+
+export async function recordSearchQaLogToTurso(
+  rawLog: Partial<PersistedSearchQaLog>
+): Promise<{ saved: boolean; id?: string }> {
+  const clean = sanitizeQaLogInput(rawLog);
+  if (!clean) return { saved: false };
+  if (!isTursoConfigured()) return { saved: false, id: clean.id };
+  if (Date.now() < tursoReadBlockedUntil) {
+    throw Object.assign(new Error('Turso SQL operations are temporarily paused (quota blocked).'), {
+      code: 'BLOCKED',
+    });
+  }
+
+  const client = await withTursoTimeout(ensureTursoSchema(), TURSO_READ_TIMEOUT_MS, 'Turso QA schema');
+  await withTursoTimeout(
+    client.execute({
+      sql: `INSERT INTO search_qa_logs (
+            id, timestamp, source, query, normalized_query, scope_badge,
+            matched_pdf_path, matched_pdf_name, matched_section, matched_updafa,
+            item_count, auto_score, status, diagnostic_ne, unmapped_roman_json,
+            user_rating, correction_json, improved_after_fix
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            timestamp = excluded.timestamp,
+            auto_score = excluded.auto_score,
+            status = excluded.status,
+            diagnostic_ne = excluded.diagnostic_ne,
+            user_rating = CASE WHEN excluded.user_rating != '' THEN excluded.user_rating ELSE search_qa_logs.user_rating END,
+            correction_json = CASE WHEN excluded.correction_json != '' THEN excluded.correction_json ELSE search_qa_logs.correction_json END,
+            improved_after_fix = MAX(search_qa_logs.improved_after_fix, excluded.improved_after_fix)`,
+      args: [
+        clean.id,
+        clean.timestamp,
+        clean.source,
+        clean.query,
+        clean.normalizedQuery,
+        clean.scopeBadge,
+        clean.matchedPdfPath || '',
+        clean.matchedPdfName || '',
+        clean.matchedSection || '',
+        clean.matchedUpdafa || '',
+        clean.itemCount,
+        clean.autoScore,
+        clean.status,
+        clean.diagnosticNe,
+        JSON.stringify(clean.unmappedRomanTokens || []),
+        clean.userRating || '',
+        clean.correction ? JSON.stringify(clean.correction) : '',
+        clean.improvedAfterFix ? 1 : 0,
+      ],
+    }),
+    TURSO_READ_TIMEOUT_MS,
+    'Turso QA insert'
+  );
+
+  // Trim logs beyond newest 500 rows to prevent unbounded growth
+  try {
+    await withTursoTimeout(
+      client.execute(
+        `DELETE FROM search_qa_logs WHERE id NOT IN (SELECT id FROM search_qa_logs ORDER BY timestamp DESC LIMIT 500)`
+      ),
+      3000,
+      'Turso QA trim'
+    );
+  } catch {
+    // non-fatal cleanup
+  }
+
+  return { saved: true, id: clean.id };
+}
+
+export async function readSearchQaLogsFromTurso(limit = 200): Promise<PersistedSearchQaLog[]> {
+  if (!isTursoConfigured()) return [];
+  const safeLimit = Math.max(10, Math.min(500, Math.round(Number(limit) || 200)));
+  const rows = await runTursoRead(async client => {
+    const rs = await client.execute({
+      sql: `SELECT id, timestamp, source, query, normalized_query, scope_badge,
+                   matched_pdf_path, matched_pdf_name, matched_section, matched_updafa,
+                   item_count, auto_score, status, diagnostic_ne, unmapped_roman_json,
+                   user_rating, correction_json, improved_after_fix
+            FROM search_qa_logs
+            ORDER BY timestamp DESC
+            LIMIT ?`,
+      args: [safeLimit],
+    });
+    return rs.rows;
+  });
+
+  const logs: PersistedSearchQaLog[] = [];
+  for (const r of rows) {
+    let unmappedRomanTokens: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.unmapped_roman_json || '[]'));
+      if (Array.isArray(parsed)) unmappedRomanTokens = parsed.map(x => String(x || '')).filter(Boolean);
+    } catch {
+      unmappedRomanTokens = [];
+    }
+    let correction: PersistedSearchQaLog['correction'] = undefined;
+    try {
+      if (String(r.correction_json || '').trim()) {
+        correction = JSON.parse(String(r.correction_json));
+      }
+    } catch {
+      correction = undefined;
+    }
+    const ratingStr = String(r.user_rating || '').trim();
+    const clean = sanitizeQaLogInput({
+      id: String(r.id || ''),
+      timestamp: String(r.timestamp || ''),
+      source: String(r.source || 'quickfinder') as PersistedSearchQaLog['source'],
+      query: String(r.query || ''),
+      normalizedQuery: String(r.normalized_query || ''),
+      scopeBadge: String(r.scope_badge || ''),
+      matchedPdfPath: String(r.matched_pdf_path || '') || undefined,
+      matchedPdfName: String(r.matched_pdf_name || '') || undefined,
+      matchedSection: String(r.matched_section || '') || undefined,
+      matchedUpdafa: String(r.matched_updafa || '') || undefined,
+      itemCount: Number(r.item_count ?? 0),
+      autoScore: Number(r.auto_score ?? 0),
+      status: String(r.status || 'fair') as PersistedSearchQaLog['status'],
+      diagnosticNe: String(r.diagnostic_ne || ''),
+      unmappedRomanTokens,
+      userRating: ratingStr === 'good' || ratingStr === 'bad' ? ratingStr : null,
+      correction,
+      improvedAfterFix: Number(r.improved_after_fix ?? 0) === 1,
+    });
+    if (clean) logs.push(clean);
+  }
+  return logs;
+}
+
+

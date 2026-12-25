@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useTransition } from 'react';
 import {
   Search,
   X,
@@ -16,14 +16,31 @@ import {
   RefreshCw,
   AlertCircle,
   ExternalLink,
+  Volume2,
+  VolumeX,
+  Book,
+  ClipboardList,
+  FileSearch,
+  KeyRound,
+  Loader2,
+  Trash2,
 } from 'lucide-react';
 import type {
   DocumentSummary,
   GroundingSource,
   LegalRow,
+  SabdakoshEntry,
   StoredDafaSummaryRecord,
   StoredPdfSummaryRecord,
 } from '../types';
+import {
+  getSingleWordDictionaryFocus,
+  partitionSabdakoshEntries,
+  searchSabdakosh,
+  speakSabdakoshEntry,
+  stopSabdakoshSpeech,
+  type SabdakoshMatchResult,
+} from '../utils/sabdakoshSearch';
 import { FontSizeScope } from '../context/FontSizeContext';
 import { FontSizeControls } from './FontSizeControls';
 import {
@@ -42,6 +59,7 @@ import {
   getCachedCanonicalDafaLookupIndex,
 } from '../utils/summaryDocIds';
 import { hasCleanUpdafaSummary } from '../utils/summarySanitizer';
+import { transliterateRomanQuestionTokens } from '../utils/legalQueryIntent';
 import {
   buildPdfSummaryLookupByRow,
   buildRowSummarySearchText,
@@ -58,18 +76,32 @@ import {
 import { toDevaDigits } from '../utils/summaryCoverage';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
+import {
+  resolvePortalSearchScope,
+  runLocalPortalAiSearch,
+  speakLocalNepaliText,
+  stopLocalNepaliSpeech,
+  type LocalPortalAiSearchResult,
+  type PortalSearchPresetScope,
+} from '../utils/portalSmartSearch';
+import { findExactSectionRowsInDocs } from '../utils/dafaFinderRules';
+import { hydrateSharedLearningRules } from '../services/searchQaSyncService';
+import { SearchFeedbackControls } from './SearchFeedbackControls';
 
 interface QuickFinderBarProps {
+  isAdminOrOwner?: boolean;
   allRows: LegalRow[];
   documents?: DocumentSummary[];
   cachedDafaMap: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
+  sabdakoshEntries?: SabdakoshEntry[];
   onOpenModal: (row: LegalRow, contextList?: LegalRow[]) => void;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
   onOpenMdSync: (filename: string, page?: string) => void;
   onOpenCompare: (row: LegalRow) => void;
   onSummarizePdf?: (path: string, page?: string) => void;
   onSelectFolderById: (folderId: string) => void;
+  onOpenReportTools?: (seed?: { tab?: 'analyze' | 'report' | 'crosscheck'; topic?: string; factsOrNotes?: string }) => void;
   externalVoiceQuery?: { text: string; seq: number } | null;
 }
 
@@ -88,6 +120,9 @@ interface SmartAiResultState {
   searchQueries: string[];
   extractedPdfUsed: boolean;
   internetWarning?: string;
+  matchedSentence?: string;
+  rewrittenQueries?: string[];
+  verifiedChunksCount?: number;
 }
 
 const QUICK_EXAMPLES = [
@@ -99,61 +134,232 @@ const QUICK_EXAMPLES = [
 ];
 
 export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
+  isAdminOrOwner = false,
   allRows,
   documents,
   cachedDafaMap,
   cachedPdfSummaries,
+  sabdakoshEntries = [],
   onOpenModal,
   onOpenPdf,
   onOpenMdSync,
   onOpenCompare,
   onSummarizePdf,
   onSelectFolderById,
+  onOpenReportTools,
   externalVoiceQuery,
 }) => {
   const {
     currentUser,
     isSignedIn,
+    hasPersonalKey,
     userApiKey,
+    keyHint,
+    keyStatus,
     verifiedMeta,
-    signInWithGoogle,
+    savePersonalApiKey,
+    clearPersonalApiKey,
   } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
   // Search state (typing updates draft query only; filtering executes on Enter / खोज्नुहोस् / Clear / Voice)
   const [query, setQuery] = useState('');
   const [submittedQuery, setSubmittedQuery] = useState('');
   const [useGoogleSearch, setUseGoogleSearch] = useState(false);
-  const [kindFilter, setKindFilter] = useState<'all' | 'dafa' | 'anusuchi'>('all');
+  const [showKeyBox, setShowKeyBox] = useState(false);
+  const [keyInput, setKeyInput] = useState('');
+  const [keyMsg, setKeyMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [kindFilter, setKindFilter] = useState<'all' | 'dafa' | 'anusuchi' | 'sabdartha'>('all');
+  const [visualKindFilter, setVisualKindFilter] = useState<'all' | 'dafa' | 'anusuchi' | 'sabdartha'>('all');
+  const [isFilterPending, startFilterTransition] = useTransition();
+  const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
   const [limit, setLimit] = useState(12);
 
-  React.useEffect(() => {
-    if (externalVoiceQuery?.text) {
-      setQuery(externalVoiceQuery.text);
-      setSubmittedQuery(externalVoiceQuery.text);
-      setKindFilter('all');
-    }
-  }, [externalVoiceQuery]);
+  // Smart Scope Selector: Portal (All) | Folder | Single PDF
+  const [scopeMode, setScopeMode] = useState<'portal' | 'folder' | 'pdf'>('portal');
+  const [selectedScopeFolderId, setSelectedScopeFolderId] = useState<string>('');
+  const [selectedScopePdfPath, setSelectedScopePdfPath] = useState<string>('');
 
-  // AI Smart Search execution state
+  const availableScopeFolders = useMemo(() => {
+    const map = new Map<string, { folderId: string; folderName: string }>();
+    for (const row of allRows) {
+      if (row.folder_id && !map.has(row.folder_id)) {
+        map.set(row.folder_id, {
+          folderId: row.folder_id,
+          folderName: row.folder_name || row.folder_id,
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      a.folderId.localeCompare(b.folderId, 'ne', { numeric: true })
+    );
+  }, [allRows]);
+
+  const availableScopePdfs = useMemo(() => {
+    const docs = documents && documents.length > 0
+      ? documents
+      : Array.from(
+          new Map(
+            allRows.map(r => [
+              r.pdf_path || r.pdf_name,
+              {
+                filename: r.pdf_name,
+                path: r.pdf_path,
+                folderId: r.folder_id,
+                folderName: r.folder_name,
+              } as DocumentSummary,
+            ])
+          ).values()
+        );
+    const filtered = selectedScopeFolderId
+      ? docs.filter(d => d.folderId === selectedScopeFolderId)
+      : docs;
+    return [...filtered].sort((a, b) => (a.filename || '').localeCompare(b.filename || '', 'ne'));
+  }, [documents, allRows, selectedScopeFolderId]);
+
+  const activePresetScope: PortalSearchPresetScope = useMemo(() => {
+    if (scopeMode === 'pdf' && selectedScopePdfPath) {
+      const doc = availableScopePdfs.find(d => d.path === selectedScopePdfPath);
+      return {
+        type: 'pdf',
+        pdfPath: selectedScopePdfPath,
+        pdfName: doc?.filename || selectedScopePdfPath.split('/').pop() || '',
+      };
+    }
+    if ((scopeMode === 'folder' || scopeMode === 'pdf') && selectedScopeFolderId) {
+      const folder = availableScopeFolders.find(f => f.folderId === selectedScopeFolderId);
+      return {
+        type: 'folder',
+        folderId: selectedScopeFolderId,
+        folderName: folder?.folderName || selectedScopeFolderId,
+      };
+    }
+    return { type: 'portal' };
+  }, [scopeMode, selectedScopeFolderId, selectedScopePdfPath, availableScopeFolders, availableScopePdfs]);
+
+  React.useEffect(() => {
+    return () => {
+      stopSabdakoshSpeech();
+      stopLocalNepaliSpeech();
+    };
+  }, []);
+
+  const [sabdakoshSourceFilter, setSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
+  const [visualSabdakoshSourceFilter, setVisualSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
+
+  const sabdakoshScopedEntries = useMemo(() => {
+    if (kindFilter !== 'sabdartha') return [];
+    return partitionSabdakoshEntries(sabdakoshEntries, sabdakoshSourceFilter);
+  }, [sabdakoshEntries, kindFilter, sabdakoshSourceFilter]);
+
+  const sabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
+    if (kindFilter !== 'sabdartha') return [];
+    const raw = submittedQuery.trim();
+    if (!raw) return [];
+    return searchSabdakosh(sabdakoshScopedEntries, raw);
+  }, [sabdakoshScopedEntries, submittedQuery, kindFilter]);
+
+  // Strict single-word Sabdartha focus for default "सबै" tab:
+  // - Bare 1 word OR explicit 1-word meaning question ("kanlaa yo vaneko k ho", "कान्लाको अर्थ के हो") -> show Sabdartha card at top
+  // - Multi-word queries -> NEVER show Sabdartha in "सबै" tab (go strictly to exact dafa title / scope / summary / AI brain)
+  const singleWordDictFocus = useMemo(
+    () => getSingleWordDictionaryFocus(submittedQuery),
+    [submittedQuery]
+  );
+
+  const singleWordSabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
+    if (kindFilter !== 'all' || !singleWordDictFocus.isSingleWordFocus || !singleWordDictFocus.headword) {
+      return [];
+    }
+    if (!sabdakoshEntries || sabdakoshEntries.length === 0) return [];
+    return searchSabdakosh(sabdakoshEntries, singleWordDictFocus.headword)
+      .filter(m => m.score >= 850 || m.matchType === 'exact' || (m.matchType === 'roman_english' && m.score >= 660))
+      .slice(0, 3);
+  }, [kindFilter, singleWordDictFocus, sabdakoshEntries]);
+
+  // AI Smart Search + Local Zero-Key Semantic Brain states
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState('');
   const [aiResult, setAiResult] = useState<SmartAiResultState | null>(null);
   const [lastAiQueryKey, setLastAiQueryKey] = useState('');
+  const [localAiLoading, setLocalAiLoading] = useState(false);
+  const [localAiResult, setLocalAiResult] = useState<LocalPortalAiSearchResult | null>(null);
+  const [isSpeakingLocalAi, setIsSpeakingLocalAi] = useState(false);
+  const localAiSeqRef = React.useRef(0);
 
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of allRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [allRows, cachedDafaMap]);
+  React.useEffect(() => {
+    void hydrateSharedLearningRules();
+  }, []);
+
+  const canonicalDafaIdx = useMemo(
+    () => getCachedCanonicalDafaLookupIndex(cachedDafaMap),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx),
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
 
   const pdfSummaryLookup = useMemo(
     () => buildPdfSummaryLookupByRow(cachedPdfSummaries),
     [cachedPdfSummaries]
   );
+
+  const runLocalAiEngine = React.useCallback(
+    async (
+      rawText: string,
+      filterOverride?: 'all' | 'dafa' | 'anusuchi' | 'sabdartha',
+      scopeOverride?: PortalSearchPresetScope
+    ) => {
+      const activeKind = filterOverride ?? kindFilter;
+      const activeScope = scopeOverride ?? activePresetScope;
+      const trimmed = rawText.trim();
+      if (!trimmed || activeKind === 'sabdartha') {
+        setLocalAiResult(null);
+        setLocalAiLoading(false);
+        return;
+      }
+      const seq = ++localAiSeqRef.current;
+      setLocalAiLoading(true);
+      try {
+        const res = await runLocalPortalAiSearch({
+          query: trimmed,
+          documents: documents || [],
+          allRows,
+          cachedDafaMap,
+          cachedPdfSummaries,
+          presetScope: activeScope,
+          kindFilter: activeKind === 'dafa' || activeKind === 'anusuchi' ? activeKind : 'all',
+          maxDistinctPdfs: activeScope.type === 'pdf' ? 1 : 3,
+        });
+        if (seq !== localAiSeqRef.current) return;
+        setLocalAiResult(res);
+      } catch {
+        if (seq === localAiSeqRef.current) {
+          setLocalAiResult(null);
+        }
+      } finally {
+        if (seq === localAiSeqRef.current) {
+          setLocalAiLoading(false);
+        }
+      }
+    },
+    [allRows, cachedDafaMap, cachedPdfSummaries, documents, kindFilter, activePresetScope]
+  );
+
+  React.useEffect(() => {
+    if (externalVoiceQuery?.text) {
+      setQuery(externalVoiceQuery.text);
+      setSubmittedQuery(externalVoiceQuery.text);
+      setVisualKindFilter('all');
+      setKindFilter('all');
+      void runLocalAiEngine(externalVoiceQuery.text, 'all');
+    }
+  }, [externalVoiceQuery, runLocalAiEngine]);
 
   const searchResult = useMemo(() => {
     const trimmed = submittedQuery.trim();
@@ -165,12 +371,25 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
         pdfCount: 0,
         totalMatches: 0,
         parsed: parseNaturalLegalQuery(''),
+        scopeBadge: '',
+        effectiveQuery: '',
+        scopedRows: allRows,
       };
     }
 
-    const { prepared, scored } = searchLegalRowsWithFallback(
+    const portalScope = resolvePortalSearchScope({
+      query: trimmed,
+      documents: documents || [],
       allRows,
-      trimmed,
+      cachedPdfSummaries,
+      presetScope: activePresetScope,
+    });
+    const scopedQ = portalScope.effectiveQuery || trimmed;
+    const effectiveLexQ = transliterateRomanQuestionTokens(scopedQ) || scopedQ;
+
+    const { prepared, scored } = searchLegalRowsWithFallback(
+      portalScope.scopedRows,
+      effectiveLexQ,
       row => rowDafaMap.get(row),
       {
         allowAnusuchiOnDottedNumber: kindFilter === 'anusuchi',
@@ -195,10 +414,20 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       metaMap.set(item.row, item.matchMeta);
     }
 
-    // When query specifies both a document hint (e.g. संविधान) AND a section/anusuchi number (e.g. धारा ५),
-    // show strictly the exact confirmed matches rather than noisy extra rows.
     let finalRows = scored.map(item => item.row);
-    if (parsed.docHintTokens.length > 0 && parsed.numberTokens.length > 0 && scored.length > 0) {
+    const isSinglePdfScope =
+      portalScope.scopedDocs.length === 1 ||
+      (portalScope.scopeDecision.tier === 1 &&
+        (portalScope.scopeDecision.lockedTargetPdfNames?.length || 0) === 1);
+    if (portalScope.explicitSection && isSinglePdfScope) {
+      const exactSectionHits = findExactSectionRowsInDocs(
+        portalScope.explicitSection,
+        portalScope.scopedRows
+      );
+      if (exactSectionHits.length > 0) {
+        finalRows = exactSectionHits.slice(0, 1);
+      }
+    } else if (parsed.docHintTokens.length > 0 && parsed.numberTokens.length > 0 && scored.length > 0) {
       const topScore = scored[0].score;
       finalRows = scored
         .filter(item => item.score >= topScore - 40)
@@ -209,7 +438,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
     const pdfSummaryMatches =
       kindFilter === 'all'
-        ? searchPdfSummariesRanked(cachedPdfSummaries, documents, trimmed)
+        ? searchPdfSummariesRanked(portalScope.scopedPdfSummaries, portalScope.scopedDocs, effectiveLexQ)
         : ([] as PdfSummarySearchResult[]);
 
     const uniquePdfKeys = new Set(finalRows.map(r => r.pdf_path || r.pdf_name));
@@ -224,30 +453,63 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       pdfCount: uniquePdfKeys.size,
       totalMatches: finalRows.length,
       parsed,
+      scopeBadge: portalScope.scopeDecision.scopeBadge,
+      effectiveQuery: scopedQ,
+      scopedRows: portalScope.scopedRows,
     };
-  }, [allRows, rowDafaMap, pdfSummaryLookup, cachedPdfSummaries, documents, submittedQuery, kindFilter]);
+  }, [allRows, rowDafaMap, pdfSummaryLookup, cachedPdfSummaries, documents, submittedQuery, kindFilter, activePresetScope]);
+
+  const mergedMatches = useMemo(() => {
+    const rescued = localAiResult?.rescuedRows;
+    if (localAiResult?.exactLocked && rescued && rescued.length > 0) {
+      return deduplicateRowsCanonical(rescued.slice(0, 1));
+    }
+    const base = searchResult.matches;
+    if (!rescued || rescued.length === 0) return base;
+    if (base.length === 0) return deduplicateRowsCanonical(rescued);
+    const seen = new Set(base);
+    const extra = rescued.filter(r => !seen.has(r));
+    return deduplicateRowsCanonical([...base, ...extra]);
+  }, [searchResult.matches, localAiResult]);
+
+  const effectiveTotalMatches = mergedMatches.length;
+  const effectivePdfCount = useMemo(() => {
+    const s = new Set(mergedMatches.map(r => r.pdf_path || r.pdf_name));
+    for (const pm of searchResult.pdfSummaryMatches) {
+      s.add(pm.record.pdfPath || pm.record.pdfName);
+    }
+    return s.size;
+  }, [mergedMatches, searchResult.pdfSummaryMatches]);
 
   const displayedMatches = useMemo(
-    () => searchResult.matches.slice(0, limit),
-    [searchResult.matches, limit]
+    () => mergedMatches.slice(0, limit),
+    [mergedMatches, limit]
   );
 
-  const runAiSmartSearch = async (overrideQuery?: string, overrideGoogle?: boolean) => {
+  const runAiSmartSearch = async (overrideQuery?: string, overrideGoogle?: boolean, forceHasKey = false) => {
     const activeQuery = (overrideQuery ?? query).trim();
     const activeGoogle = overrideGoogle ?? useGoogleSearch;
     if (!activeQuery) return;
 
-    if (!isSignedIn) {
+    if (!canUseGeminiAi && !forceHasKey) {
       setAiResult(null);
       if (activeGoogle) {
-        setAiError('PDF + बाह्य इन्टरनेटबाट खोज्न पहिले Google बाट Sign-In गर्नुहोस्।');
+        setShowKeyBox(true);
+        setAiError('बाह्य इन्टरनेट खोजका लागि कृपया तल आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
       } else {
+        // Local PDF/Dafa/Summary search runs cleanly with zero Gemini API calls
         setAiError('');
       }
       return;
     }
 
-    const requestSignature = `${activeQuery}::${activeGoogle ? 'G' : 'PDF'}`;
+    const scopeSig =
+      activePresetScope.type === 'pdf'
+        ? `PDF:${activePresetScope.pdfPath}`
+        : activePresetScope.type === 'folder'
+        ? `F:${activePresetScope.folderId}`
+        : 'ALL';
+    const requestSignature = `${activeQuery}::${activeGoogle ? 'G' : 'PDF'}::${scopeSig}`;
     if (requestSignature === lastAiQueryKey && aiResult && !aiError) {
       return;
     }
@@ -257,13 +519,21 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     setLastAiQueryKey(requestSignature);
 
     try {
-      const canReuseComputed = activeQuery === submittedQuery.trim() && searchResult.matches.length > 0;
-      const topRows = canReuseComputed
-        ? searchResult.matches.slice(0, 5)
+      const portalScope = resolvePortalSearchScope({
+        query: activeQuery,
+        documents: documents || [],
+        allRows,
+        cachedPdfSummaries,
+        presetScope: activePresetScope,
+      });
+      const canReuseComputed = activeQuery === submittedQuery.trim() && mergedMatches.length > 0;
+      const poolRows = canReuseComputed
+        ? mergedMatches.slice(0, 6)
         : (() => {
+            const fallbackRawQ = portalScope.effectiveQuery || activeQuery;
             const { scored } = searchLegalRowsWithFallback(
-              allRows,
-              activeQuery,
+              portalScope.scopedRows,
+              transliterateRomanQuestionTokens(fallbackRawQ) || fallbackRawQ,
               row => rowDafaMap.get(row),
               {
                 allowAnusuchiOnDottedNumber: kindFilter === 'anusuchi',
@@ -277,8 +547,22 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             scored.sort(
               (a, b) => b.score - a.score || (a.row.order_index || 0) - (b.row.order_index || 0)
             );
-            return scored.slice(0, 5).map(x => x.row);
+            return scored.slice(0, 6).map(x => x.row);
           })();
+      // Prefer up to 6 candidates spanning distinct PDFs first so Multi-Chunk RAG verifies Top 3 Acts
+      const topRows: LegalRow[] = [];
+      const seenCandidatePdfs = new Set<string>();
+      for (const r of poolRows) {
+        if (topRows.length >= 6) break;
+        if (!seenCandidatePdfs.has(r.pdf_path)) {
+          seenCandidatePdfs.add(r.pdf_path);
+          topRows.push(r);
+        }
+      }
+      for (const r of poolRows) {
+        if (topRows.length >= 6) break;
+        if (!topRows.includes(r)) topRows.push(r);
+      }
 
       const scoredCandidates = topRows.map(row => {
         const cleanSum = buildRowSummarySearchText(rowDafaMap.get(row));
@@ -330,22 +614,64 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     }
   };
 
+  const handleSelectKindFilter = (nextFilter: 'all' | 'dafa' | 'anusuchi' | 'sabdartha') => {
+    setVisualKindFilter(nextFilter);
+    stopSabdakoshSpeech();
+    setSpeakingSabdakoshId(null);
+    stopLocalNepaliSpeech();
+    setIsSpeakingLocalAi(false);
+
+    const trimmed = query.trim();
+    if (trimmed) {
+      setSubmittedQuery(trimmed);
+      setAiError('');
+      if (nextFilter !== 'sabdartha') {
+        setLimit(12);
+        void runLocalAiEngine(trimmed, nextFilter);
+        if (canUseGeminiAi || useGoogleSearch) {
+          void runAiSmartSearch(trimmed);
+        }
+      }
+    } else {
+      setAiError('');
+    }
+
+    startFilterTransition(() => {
+      setKindFilter(nextFilter);
+    });
+  };
+
+  const handleSelectSabdakoshSource = (src: 'all' | 'bhumi' | 'brihat') => {
+    setVisualSabdakoshSourceFilter(src);
+    startFilterTransition(() => {
+      setSabdakoshSourceFilter(src);
+    });
+  };
+
   const handleSubmitSearch = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = query.trim();
-    setSubmittedQuery(trimmed);
-    setLimit(12);
-    if (!trimmed) {
+    if (kindFilter === 'sabdartha') {
+      setSubmittedQuery(trimmed);
       setAiResult(null);
       setAiError('');
       return;
     }
+    setSubmittedQuery(trimmed);
+    setLimit(12);
+    if (!trimmed) {
+      setAiResult(null);
+      setLocalAiResult(null);
+      setAiError('');
+      return;
+    }
+    void runLocalAiEngine(trimmed);
     void runAiSmartSearch(trimmed);
   };
 
   const hasQuery = query.trim().length > 0;
   const hasSubmittedQuery = submittedQuery.trim().length > 0;
-  const primaryMatchedRow = searchResult.matches[0];
+  const primaryMatchedRow = mergedMatches[0];
 
   return (
     <FontSizeScope
@@ -355,31 +681,184 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       {/* Row 1: Clean Search Scope Status + Font Controls (Single Sign-In lives in Navbar) */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
         <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
-          {!isSignedIn ? (
+          {canUseGeminiAi ? (
+            <div className="inline-flex flex-wrap items-center gap-1.5 min-w-0">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold min-w-0">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="truncate">
+                  {currentUser?.email ? `${currentUser.email} · ` : ''}
+                  {isAdminOrOwner
+                    ? 'Owner AI खोज सक्रिय'
+                    : `व्यक्तिगत Gemini Key सक्रिय (${keyHint || 'सक्रिय'})`}
+                </span>
+              </span>
+              {!isAdminOrOwner && hasPersonalKey && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setKeyMsg(null);
+                      setShowKeyBox(v => !v);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700 text-[11px] font-bold cursor-pointer shrink-0"
+                    title="Gemini Key बदल्नुहोस्"
+                  >
+                    <KeyRound className="w-3 h-3" />
+                    <span>बदल्नुहोस्</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      setKeyMsg(null);
+                      const res = await clearPersonalApiKey();
+                      setKeyInput('');
+                      setShowKeyBox(true);
+                      setKeyMsg(
+                        res.ok
+                          ? { type: 'ok', text: res.message || 'व्यक्तिगत Key हटाइयो। अब नयाँ Key राख्नुहोस्।' }
+                          : { type: 'err', text: res.message || 'Key हटाउन सकिएन।' }
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold cursor-pointer shrink-0"
+                    title="Gemini Key हटाउनुहोस् र नयाँ राख्नुहोस्"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Del</span>
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
             <span className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
               <Search className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-              <span>दफा, शीर्षक, दफा/उपदफा सारांश र PDF सारांश भित्र स्मार्ट खोज</span>
-            </span>
-          ) : (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span>
-                {currentUser?.email ? `${currentUser.email} · ` : ''}Google खाता · AI खोज सक्रिय
-              </span>
+              <span>दफा, शीर्षक, दफा/उपदफा सारांश र PDF सारांश भित्र निःशुल्क खोज (बाह्य इन्टरनेटका लागि Key राख्नुहोस्)</span>
             </span>
           )}
         </div>
 
         <div className="flex items-center justify-between md:justify-end gap-2 shrink-0">
           <span className="text-[11px] text-slate-500 hidden xl:inline">
-            {isSignedIn
-              ? useGoogleSearch
-                ? 'मोड: PDF + बाह्य इन्टरनेट खोज'
-                : 'मोड: PDF मात्र (विस्तृत AI सारांश)'
-              : 'शीर्षक, सारांश र स्रोत (AI विस्तारका लागि Sign-In)'}
+            {useGoogleSearch
+              ? 'मोड: PDF + बाह्य इन्टरनेट खोज'
+              : 'मोड: PDF मात्र (विस्तृत AI सारांश)'}
           </span>
           <FontSizeControls variant="light" />
         </div>
+      </div>
+
+      {/* Smart Scope Selector Row: Portal (All) | Folder | Single PDF */}
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        <span className="font-bold text-slate-600 shrink-0">खोज क्षेत्र:</span>
+        <div className="inline-flex items-center rounded-lg bg-slate-100 p-0.5 border border-slate-200 shrink-0">
+          {(
+            [
+              { id: 'portal', label: 'सबै' },
+              { id: 'folder', label: 'फोल्डर' },
+              { id: 'pdf', label: 'एउटा PDF' },
+            ] as const
+          ).map(opt => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                setScopeMode(opt.id);
+                setLastAiQueryKey('');
+                let nextScope: PortalSearchPresetScope = { type: 'portal' };
+                if (opt.id === 'portal') {
+                  setSelectedScopeFolderId('');
+                  setSelectedScopePdfPath('');
+                } else if (opt.id === 'folder') {
+                  const fid = selectedScopeFolderId || availableScopeFolders[0]?.folderId || '';
+                  setSelectedScopeFolderId(fid);
+                  setSelectedScopePdfPath('');
+                  const fname = availableScopeFolders.find(f => f.folderId === fid)?.folderName || fid;
+                  if (fid) nextScope = { type: 'folder', folderId: fid, folderName: fname };
+                } else if (opt.id === 'pdf') {
+                  const doc =
+                    availableScopePdfs.find(d => d.path === selectedScopePdfPath) ||
+                    availableScopePdfs[0];
+                  if (doc) {
+                    setSelectedScopePdfPath(doc.path);
+                    nextScope = { type: 'pdf', pdfPath: doc.path, pdfName: doc.filename };
+                  }
+                }
+                if (submittedQuery.trim() && kindFilter !== 'sabdartha') {
+                  void runLocalAiEngine(submittedQuery.trim(), kindFilter, nextScope);
+                }
+              }}
+              className={`px-2.5 py-1 rounded-md font-bold transition-colors cursor-pointer whitespace-nowrap ${
+                scopeMode === opt.id
+                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {(scopeMode === 'folder' || scopeMode === 'pdf') && (
+          <select
+            value={selectedScopeFolderId}
+            onChange={e => {
+              const fid = e.target.value;
+              setSelectedScopeFolderId(fid);
+              setSelectedScopePdfPath('');
+              setLastAiQueryKey('');
+              const fname = availableScopeFolders.find(f => f.folderId === fid)?.folderName || fid;
+              const nextScope: PortalSearchPresetScope = fid
+                ? { type: 'folder', folderId: fid, folderName: fname }
+                : { type: 'portal' };
+              if (submittedQuery.trim() && kindFilter !== 'sabdartha') {
+                void runLocalAiEngine(submittedQuery.trim(), kindFilter, nextScope);
+              }
+            }}
+            className="max-w-full sm:max-w-[210px] px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/50 text-slate-800 font-semibold text-[11px] focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            aria-label="फोल्डर छान्नुहोस्"
+          >
+            {scopeMode === 'pdf' && <option value="">सबै फोल्डरका PDF</option>}
+            {availableScopeFolders.map(f => (
+              <option key={f.folderId} value={f.folderId}>
+                {f.folderName}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {scopeMode === 'pdf' && (
+          <select
+            value={selectedScopePdfPath}
+            onChange={e => {
+              const pPath = e.target.value;
+              setSelectedScopePdfPath(pPath);
+              setLastAiQueryKey('');
+              const doc = availableScopePdfs.find(d => d.path === pPath);
+              const nextScope: PortalSearchPresetScope = pPath
+                ? { type: 'pdf', pdfPath: pPath, pdfName: doc?.filename || '' }
+                : selectedScopeFolderId
+                ? {
+                    type: 'folder',
+                    folderId: selectedScopeFolderId,
+                    folderName:
+                      availableScopeFolders.find(f => f.folderId === selectedScopeFolderId)?.folderName ||
+                      selectedScopeFolderId,
+                  }
+                : { type: 'portal' };
+              if (submittedQuery.trim() && kindFilter !== 'sabdartha') {
+                void runLocalAiEngine(submittedQuery.trim(), kindFilter, nextScope);
+              }
+            }}
+            className="max-w-full sm:max-w-[260px] px-2 py-1 rounded-lg border border-rose-200 bg-rose-50/50 text-slate-800 font-semibold text-[11px] focus:outline-none focus:ring-1 focus:ring-rose-500"
+            aria-label="PDF छान्नुहोस्"
+          >
+            <option value="">PDF छान्नुहोस् ({toDevaDigits(availableScopePdfs.length)})</option>
+            {availableScopePdfs.map(d => (
+              <option key={d.path} value={d.path}>
+                {d.filename.replace(/\.pdf$/i, '')}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
 
       {/* Row 2: Search Box ("कुनै पनि विवरण खोज्नुहोस्") + Side Google Checkbox + Search Button */}
@@ -398,16 +877,23 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 setLastAiQueryKey('');
               }
             }}
-            placeholder="कुनै पनि विवरण खोज्नुहोस् (टाइप गरी Enter वा खोज्नुहोस् थिच्नुहोस्)..."
+            placeholder={
+              kindFilter === 'sabdartha'
+                ? "शब्दार्थ खोज्न नेपाली वा Phonetic English (जस्तै: malpot, adhikar, नापी) टाइप गरी खोज्नुहोस् थिच्नुहोस्..."
+                : "कुनै पनि विवरण खोज्नुहोस् (टाइप गरी Enter वा खोज्नुहोस् थिच्नुहोस्)..."
+            }
             className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
           />
           {(hasQuery || hasSubmittedQuery) && (
             <button
               type="button"
               onClick={() => {
+                stopLocalNepaliSpeech();
+                setIsSpeakingLocalAi(false);
                 setQuery('');
                 setSubmittedQuery('');
                 setAiResult(null);
+                setLocalAiResult(null);
                 setAiError('');
                 setLastAiQueryKey('');
               }}
@@ -420,7 +906,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
         </div>
 
         <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 flex-wrap">
-          {/* External Internet (बाह्य इन्टरनेट) Checkbox — searches PDF + External Internet when signed in */}
+          {/* External Internet (बाह्य इन्टरनेट) Checkbox — searches PDF + Live External Internet */}
           <label
             className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border text-xs font-bold cursor-pointer select-none transition-colors ${
               useGoogleSearch
@@ -436,8 +922,12 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 const checked = e.target.checked;
                 setUseGoogleSearch(checked);
                 setAiError('');
-                if (checked && !isSignedIn) {
-                  setAiError('PDF + बाह्य इन्टरनेट खोजका लागि कृपया Google बाट Sign-In गर्नुहोस्।');
+                if (checked && !canUseGeminiAi) {
+                  setShowKeyBox(true);
+                  setKeyMsg({
+                    type: 'err',
+                    text: 'बाह्य इन्टरनेट खोज चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।',
+                  });
                 }
               }}
               className="w-3.5 h-3.5 rounded text-emerald-600 focus:ring-emerald-500 cursor-pointer"
@@ -449,52 +939,165 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
           {/* Search Submit Button */}
           <button
             type="submit"
-            disabled={!hasQuery || aiLoading}
+            disabled={!hasQuery || aiLoading || localAiLoading}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-300 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
-            {aiLoading ? (
+            {aiLoading || localAiLoading ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin" />
             ) : (
               <Search className="w-3.5 h-3.5" />
             )}
-            <span>खोज्नुहोस्</span>
+            <span>{aiLoading || localAiLoading ? 'खोजिँदैछ...' : 'खोज्नुहोस् · AI'}</span>
           </button>
 
           {/* Quick Kind Filter */}
           <div className="inline-flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-xs">
             <button
               type="button"
-              onClick={() => setKindFilter('all')}
+              onClick={() => handleSelectKindFilter('all')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                kindFilter === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                visualKindFilter === 'all' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               सबै
             </button>
             <button
               type="button"
-              onClick={() => setKindFilter('dafa')}
+              onClick={() => handleSelectKindFilter('dafa')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                kindFilter === 'dafa' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                visualKindFilter === 'dafa' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               दफा / धारा
             </button>
             <button
               type="button"
-              onClick={() => setKindFilter('anusuchi')}
+              onClick={() => handleSelectKindFilter('anusuchi')}
               className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
-                kindFilter === 'anusuchi' ? 'bg-purple-700 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                visualKindFilter === 'anusuchi' ? 'bg-purple-700 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
               अनुसूची
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectKindFilter('sabdartha')}
+              className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer flex items-center gap-1 ${
+                visualKindFilter === 'sabdartha'
+                  ? 'bg-amber-600 text-white shadow-2xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="नेपाली बृहत् शब्दकोश र भूमि शब्दकोशका शब्दार्थ हेर्नुहोस्"
+            >
+              {isFilterPending && visualKindFilter === 'sabdartha' ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Book className="w-3 h-3" />
+              )}
+              <span>शब्दार्थ</span>
             </button>
           </div>
         </div>
       </form>
 
+      {/* Inline Personal Gemini API Key Box when बाह्य इन्टरनेट is ticked */}
+      {!isAdminOrOwner && (showKeyBox || (useGoogleSearch && !hasPersonalKey)) && (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 font-bold text-emerald-950">
+              <KeyRound className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+              <span>बाह्य इन्टरनेट (Google Search) खोजका लागि आफ्नै Gemini API Key राख्नुहोस्</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <a
+                href="https://aistudio.google.com/api-keys"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:underline"
+              >
+                <span>निःशुल्क Key लिनुहोस्</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+              <button
+                type="button"
+                onClick={() => setShowKeyBox(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+                title="लुकाउनुहोस्"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+            <input
+              type="password"
+              value={keyInput}
+              onChange={e => setKeyInput(e.target.value)}
+              placeholder="आफ्नो Gemini API Key (AIza...) यहाँ Paste गर्नुहोस्"
+              className="flex-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-slate-900 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={keyStatus === 'checking' || !keyInput.trim()}
+                onClick={async () => {
+                  setKeyMsg(null);
+                  const res = await savePersonalApiKey(keyInput);
+                  if (res.ok) {
+                    setKeyInput('');
+                    setKeyMsg({ type: 'ok', text: res.message });
+                    setAiError('');
+                    setShowKeyBox(false);
+                    if (query.trim()) {
+                      setSubmittedQuery(query.trim());
+                      void runAiSmartSearch(query.trim(), useGoogleSearch, true);
+                    }
+                  } else {
+                    setKeyMsg({ type: 'err', text: res.message });
+                  }
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-300 text-white font-bold text-xs cursor-pointer shrink-0"
+              >
+                {keyStatus === 'checking' && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>सेभ गरी खोज्नुहोस्</span>
+              </button>
+              {hasPersonalKey && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await clearPersonalApiKey();
+                    setKeyInput('');
+                    setKeyMsg(
+                      res.ok
+                        ? { type: 'ok', text: res.message || 'व्यक्तिगत Key हटाइयो।' }
+                        : { type: 'err', text: res.message || 'Key हटाउन सकिएन।' }
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-xs cursor-pointer shrink-0"
+                  title="Gemini Key हटाउनुहोस् र नयाँ राख्नुहोस्"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Del</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {keyMsg && (
+            <div
+              className={`text-[11px] font-semibold ${
+                keyMsg.type === 'ok' ? 'text-emerald-800' : 'text-rose-700'
+              }`}
+            >
+              {keyMsg.text}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Subtle Quick Examples when idle */}
-      {!hasSubmittedQuery && (
+      {kindFilter !== 'sabdartha' && !hasSubmittedQuery && (
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
           <span className="font-semibold text-slate-600">तत्काल उदाहरण:</span>
           {QUICK_EXAMPLES.map(ex => (
@@ -506,52 +1109,356 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 setSubmittedQuery(ex.query);
                 setLimit(12);
                 setAiError('');
-                if (isSignedIn) {
-                  void runAiSmartSearch(ex.query, useGoogleSearch);
-                }
+                void runLocalAiEngine(ex.query);
+                void runAiSmartSearch(ex.query, useGoogleSearch);
               }}
               className="px-2 py-0.5 rounded-md bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-200 font-medium transition-colors cursor-pointer"
             >
               {ex.label}
             </button>
           ))}
+          {onOpenReportTools && (
+            <>
+              <button
+                type="button"
+                onClick={() => onOpenReportTools({ tab: 'analyze' })}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold transition-colors cursor-pointer"
+              >
+                <FileSearch className="w-3 h-3" />
+                <span>फाइल/फोटो जाँच र दफा खोज</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenReportTools({ tab: 'report' })}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 font-bold transition-colors cursor-pointer"
+              >
+                <ClipboardList className="w-3 h-3" />
+                <span>रिपोर्ट तयार</span>
+              </button>
+            </>
+          )}
         </div>
       )}
 
       {/* AI Error / Notice Banner */}
-      {aiError && (
+      {kindFilter !== 'sabdartha' && aiError && (
         <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>{aiError}</span>
           </div>
-          {!isSignedIn && (
+          {!canUseGeminiAi && !isAdminOrOwner && (
             <button
               type="button"
-              onClick={() => void signInWithGoogle()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+              onClick={() => setShowKeyBox(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold shrink-0 cursor-pointer"
             >
-              <LogIn className="w-3 h-3 text-emerald-400" />
-              <span>Sign-In</span>
+              <KeyRound className="w-3 h-3" />
+              <span>Gemini Key राख्नुहोस्</span>
             </button>
           )}
         </div>
       )}
 
-      {/* AI Loading Indicator */}
-      {aiLoading && (
-        <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 flex items-center gap-2.5 text-xs font-semibold text-indigo-900">
-          <RefreshCw className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
-          <span>
-            {useGoogleSearch
-              ? 'Google खाताको Gemini बाट स्थानीय PDF र बाह्य इन्टरनेट दुवैमा खोजिँदैछ...'
-              : 'स्थानीय PDF संरचना र पृष्ठ पाठ भित्रबाट मात्र पुष्टि गरिँदैछ...'}
-          </span>
+      {/* Immediate Search-in-Progress / AI Thinking Skeleton Card */}
+      {kindFilter !== 'sabdartha' && (aiLoading || localAiLoading) && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-slate-50 p-3.5 sm:p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-indigo-900">
+              <RefreshCw className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+              <span>
+                {useGoogleSearch && aiLoading
+                  ? 'खोज जारी छ · व्यक्तिगत Gemini Key बाट PDF र बाह्य इन्टरनेट विश्लेषण हुँदैछ...'
+                  : 'खोज जारी छ / AI विश्लेषण हुँदैछ — सटीक दफा र उपदफा मिलाइँदैछ...'}
+              </span>
+            </div>
+            <span className="text-[10px] font-semibold text-indigo-600 animate-pulse shrink-0">
+              कृपया पर्खनुहोस्
+            </span>
+          </div>
+          <div className="space-y-2 animate-pulse">
+            <div className="h-3.5 bg-indigo-100/90 rounded-md w-11/12" />
+            <div className="h-3.5 bg-indigo-100/75 rounded-md w-4/5" />
+            <div className="h-3 bg-slate-200/80 rounded-md w-3/5" />
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 animate-pulse pt-0.5">
+            <div className="h-11 rounded-lg bg-white border border-indigo-100 px-3 py-2 flex items-center gap-2">
+              <div className="w-16 h-4 rounded bg-rose-100" />
+              <div className="flex-1 h-3.5 rounded bg-slate-100" />
+            </div>
+            <div className="h-11 rounded-lg bg-white border border-indigo-100 px-3 py-2 flex items-center gap-2">
+              <div className="w-16 h-4 rounded bg-indigo-100" />
+              <div className="flex-1 h-3.5 rounded bg-slate-100" />
+            </div>
+          </div>
         </div>
       )}
 
+      {/* Single-Word Dictionary ("शब्दार्थ") Priority Card on default "सबै" tab (never shown for multi-word queries) */}
+      {kindFilter === 'all' && hasSubmittedQuery && singleWordSabdakoshMatches.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-gradient-to-br from-amber-50/70 via-white to-orange-50/30 p-3.5 sm:p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300">
+                <Book className="w-3.5 h-3.5 text-amber-700" />
+                <span>शब्दार्थ (एकल शब्द खोज)</span>
+              </span>
+              <span className="text-[11px] text-amber-900 font-semibold">
+                “{singleWordDictFocus.headword}”
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const topEntry = singleWordSabdakoshMatches[0].entry;
+                if (speakingSabdakoshId === topEntry.id) {
+                  stopSabdakoshSpeech();
+                  setSpeakingSabdakoshId(null);
+                } else {
+                  setSpeakingSabdakoshId(topEntry.id);
+                  speakSabdakoshEntry(topEntry, () => setSpeakingSabdakoshId(null));
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                speakingSabdakoshId === singleWordSabdakoshMatches[0].entry.id
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : 'bg-amber-600 hover:bg-amber-500 text-white'
+              }`}
+            >
+              {speakingSabdakoshId === singleWordSabdakoshMatches[0].entry.id ? (
+                <>
+                  <VolumeX className="w-3.5 h-3.5" />
+                  <span>सुनाउन रोक्नुहोस्</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="w-3.5 h-3.5" />
+                  <span>आवाजमा सुनाउनुहोस्</span>
+                </>
+              )}
+            </button>
+          </div>
+          <div className="space-y-2">
+            {singleWordSabdakoshMatches.map(({ entry }) => {
+              const isBrihat =
+                (entry.category || '').includes('बृहत्') ||
+                (entry.referenceLaw || '').includes('बृहत्') ||
+                (entry.referenceLaw || '').includes('प्रज्ञा');
+              return (
+                <div
+                  key={entry.id}
+                  className="rounded-lg bg-white border border-amber-200 px-3 py-2 space-y-1"
+                >
+                  <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm">
+                    <span className="font-bold text-slate-900">{entry.word}</span>
+                    {entry.romanized && (
+                      <span className="text-slate-500 italic text-xs">({entry.romanized})</span>
+                    )}
+                    {entry.englishTerm && (
+                      <span className="text-indigo-700 font-medium text-xs">— {entry.englishTerm}</span>
+                    )}
+                    <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-semibold">
+                      {isBrihat ? 'नेपाली बृहत् शब्दकोश' : 'भूमि शब्दकोश'}
+                    </span>
+                  </div>
+                  <p className="text-xs sm:text-sm text-slate-800 leading-relaxed">
+                    {entry.meaningNepali}
+                  </p>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Zero-Cost Local AI Brain Multi-PDF + Single-Updafa Answer Card */}
+      {kindFilter !== 'sabdartha' &&
+        !aiResult &&
+        !localAiLoading &&
+        localAiResult &&
+        hasSubmittedQuery &&
+        localAiResult.items.length > 0 && (
+          <div className="rounded-xl border border-indigo-300 bg-gradient-to-br from-indigo-50/50 via-white to-emerald-50/30 p-3.5 sm:p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold">
+                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${
+                  localAiResult.answerEngine === 'rule-exact'
+                    ? 'bg-emerald-100 text-emerald-950 border-emerald-300'
+                    : localAiResult.answerEngine === 'rule-cross-law'
+                    ? 'bg-sky-100 text-sky-950 border-sky-300'
+                    : 'bg-indigo-100 text-indigo-900 border-indigo-300'
+                }`}>
+                  <Sparkles className={`w-3.5 h-3.5 ${
+                    localAiResult.answerEngine === 'rule-exact'
+                      ? 'text-emerald-700'
+                      : localAiResult.answerEngine === 'rule-cross-law'
+                      ? 'text-sky-700'
+                      : 'text-indigo-700'
+                  }`} />
+                  <span>
+                    {localAiResult.answerEngine === 'rule-exact'
+                      ? 'सटीक नियम उत्तर (० API · ० AI प्रतीक्षा)'
+                      : localAiResult.answerEngine === 'rule-cross-law'
+                      ? 'ऐन + नियमावली संयुक्त उत्तर (० API)'
+                      : 'स्थानीय AI सटीक उत्तर (० API शुल्क)'}
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[11px]">
+                  <Folder className="w-3 h-3 text-amber-700" />
+                  <span>दायरा: {localAiResult.scope.scopeDecision.scopeBadge}</span>
+                </span>
+                {(localAiResult.usedMiniLmClauseRank || localAiResult.brainMeta?.usedPrecomputedVectors) && (
+                  <span className="text-[10px] font-semibold text-indigo-700">
+                    {localAiResult.usedMiniLmClauseRank
+                      ? '· MiniLM वाक्य छनोट'
+                      : '· तत्काल प्री-कम्प्युटेड भेक्टर'}
+                  </span>
+                )}
+              </div>
+              {localAiResult.spokenReply && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isSpeakingLocalAi) {
+                      stopLocalNepaliSpeech();
+                      setIsSpeakingLocalAi(false);
+                    } else {
+                      setIsSpeakingLocalAi(true);
+                      speakLocalNepaliText(
+                        localAiResult.spokenReply,
+                        () => setIsSpeakingLocalAi(false),
+                        `स्थानीय AI उत्तर: ${submittedQuery.slice(0, 28)}`
+                      );
+                    }
+                  }}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                    isSpeakingLocalAi
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  }`}
+                >
+                  {isSpeakingLocalAi ? (
+                    <>
+                      <VolumeX className="w-3.5 h-3.5" />
+                      <span>सुनाउन रोक्नुहोस्</span>
+                    </>
+                  ) : (
+                    <>
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>आवाजमा सुनाउनुहोस्</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {localAiResult.spokenReply && (
+              <div className="rounded-lg bg-white/95 border border-indigo-200 px-3 py-2 text-xs sm:text-sm text-slate-900 leading-relaxed font-medium">
+                {localAiResult.spokenReply}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              {localAiResult.items.map((item, idx) => (
+                <div
+                  key={`${item.pdfPath}_${item.sectionCitation}_${idx}`}
+                  className="rounded-lg bg-white border border-slate-200 p-2.5 space-y-1.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      {localAiResult.items.length > 1 && (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
+                          {toDevaDigits(idx + 1)}
+                        </span>
+                      )}
+                      <span className="font-bold text-rose-800 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded">
+                        {item.cleanPdfTitle}
+                      </span>
+                      <span className="font-bold text-indigo-900 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
+                        {item.sectionCitation}
+                        {item.sectionTitle ? ` — ${item.sectionTitle}` : ''}
+                      </span>
+                      {item.matchedUpdafaLabel && (
+                        <span className="font-bold text-teal-900 bg-teal-50 border border-teal-300 px-2 py-0.5 rounded">
+                          {item.matchedUpdafaLabel}
+                          {item.matchedUpdafaTitle ? ` (${item.matchedUpdafaTitle})` : ''}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPdf(
+                            item.pdfPath,
+                            String(item.page || '1'),
+                            getDisplaySectionId(item.row) || item.sectionTitle
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-semibold cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>PDF पृ. {item.page}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onOpenModal(item.row, mergedMatches)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-white text-[10px] font-semibold cursor-pointer"
+                      >
+                        <span>विवरण</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    className={`rounded-md px-2 py-1.5 text-xs text-slate-800 leading-relaxed ${
+                      item.selectionMethod === 'minilm'
+                        ? 'bg-indigo-50/45 border-l-2 border-indigo-400'
+                        : ''
+                    }`}
+                  >
+                    {item.selectionMethod === 'minilm' && (
+                      <div className="text-[10px] font-bold text-indigo-700 mb-0.5">
+                        MiniLM छनोट वाक्य
+                      </div>
+                    )}
+                    <p>{item.conciseSummary}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <SearchFeedbackControls
+              source="quickfinder"
+              query={submittedQuery}
+              scopeBadge={localAiResult.scope.scopeDecision.scopeBadge}
+              scopeTier={localAiResult.scope.scopeDecision.tier}
+              elapsedMs={localAiResult.elapsedMs}
+              spokenReply={localAiResult.spokenReply}
+              items={localAiResult.items.map(it => ({
+                pdfPath: it.pdfPath,
+                pdfName: it.pdfName,
+                cleanPdfTitle: it.cleanPdfTitle,
+                sectionCitation: it.sectionCitation,
+                sectionTitle: it.sectionTitle,
+                matchedUpdafaLabel: it.matchedUpdafaLabel,
+                conciseSummary: it.conciseSummary,
+                score: it.score,
+                hasDafaRec: Boolean(it.dafaRec),
+              }))}
+              documents={documents || []}
+              onRetryQuery={() => {
+                void runLocalAiEngine(submittedQuery);
+              }}
+            />
+          </div>
+        )}
+
       {/* Focused AI Result Card */}
-      {aiResult && !aiLoading && hasSubmittedQuery && (
+      {kindFilter !== 'sabdartha' && aiResult && !aiLoading && hasSubmittedQuery && (
         <div
           className={`rounded-xl border p-3.5 sm:p-4 space-y-2.5 ${
             aiResult.mode === 'pdf-and-internet'
@@ -574,7 +1481,9 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               )}
               {aiResult.extractedPdfUsed && (
                 <span className="text-[11px] font-semibold text-emerald-700">
-                  · वास्तविक PDF पृष्ठ पाठ प्रमाणित
+                  {aiResult.verifiedChunksCount && aiResult.verifiedChunksCount > 1
+                    ? `· ${toDevaDigits(aiResult.verifiedChunksCount)} PDF पृष्ठ जाँचियो`
+                    : '· वास्तविक PDF पृष्ठ पाठ प्रमाणित'}
                 </span>
               )}
             </div>
@@ -610,6 +1519,12 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
           {/* 2. सारांश (directly below Highlighted Header, right above स्रोत) */}
           <div className="rounded-lg bg-white/90 border border-slate-200 px-3 py-2 space-y-1.5">
+            {aiResult.matchedSentence && (
+              <div className="rounded-md bg-emerald-50/70 border-l-2 border-emerald-500 px-2.5 py-1.5 text-xs text-slate-900 leading-relaxed">
+                <span className="font-bold text-emerald-800 mr-1">मुख्य सटीक वाक्य:</span>
+                <span>{aiResult.matchedSentence}</span>
+              </div>
+            )}
             <div className="text-[11px] font-extrabold text-emerald-800">सारांश:</div>
             <p className="text-xs sm:text-sm text-slate-800 leading-relaxed whitespace-pre-line">
               {aiResult.answerNepali}
@@ -670,65 +1585,323 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             </div>
           )}
 
-          {primaryMatchedRow && (
-            <div className="pt-1 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenPdf(
-                    primaryMatchedRow.pdf_path,
-                    String(getDisplaySectionPage(primaryMatchedRow) || '1'),
-                    getDisplaySectionId(primaryMatchedRow) || getDisplaySectionTitle(primaryMatchedRow)
-                  )
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer"
-              >
-                <Eye className="w-3 h-3" />
-                <span>PDF पृष्ठ खोल्नुहोस्</span>
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onOpenMdSync(
-                    primaryMatchedRow.pdf_name,
-                    String(getDisplaySectionPage(primaryMatchedRow) || '1')
-                  )
-                }
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-semibold cursor-pointer"
-              >
-                <Columns className="w-3 h-3" />
-                <span>MD सिंक</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenModal(primaryMatchedRow, searchResult.matches)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
-              >
-                <Sparkles className="w-3 h-3 text-amber-300" />
-                <span>१०-स्तम्भ विवरण</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenCompare(primaryMatchedRow)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold cursor-pointer"
-              >
-                <GitCompare className="w-3 h-3" />
-                <span>तुलना</span>
-              </button>
+          {(primaryMatchedRow || aiResult.confirmedPdfPath) && (() => {
+            const targetPath = aiResult.confirmedPdfPath || primaryMatchedRow?.pdf_path || '';
+            const targetRow =
+              (targetPath
+                ? mergedMatches.find(r => r.pdf_path === targetPath) ||
+                  allRows.find(r => r.pdf_path === targetPath)
+                : undefined) || primaryMatchedRow;
+            const targetPdfName = aiResult.confirmedPdfName || targetRow?.pdf_name || '';
+            const pageFromLabel = aiResult.pageLabel?.match(/पुस्तक पृ\.\s*([०-९0-9]+)/)?.[1];
+            const targetBookPage =
+              targetRow && targetRow.pdf_path === primaryMatchedRow?.pdf_path
+                ? String(getDisplaySectionPage(targetRow) || pageFromLabel || '1')
+                : String(pageFromLabel || (targetRow ? getDisplaySectionPage(targetRow) : '') || '1');
+            const targetHighlight =
+              aiResult.matchedSentence ||
+              (targetRow
+                ? getDisplaySectionId(targetRow) || getDisplaySectionTitle(targetRow)
+                : undefined);
+            return (
+              <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                {targetPath && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenPdf(targetPath, targetBookPage, targetHighlight)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Eye className="w-3 h-3" />
+                    <span>PDF पृष्ठ खोल्नुहोस्</span>
+                  </button>
+                )}
+                {targetPdfName && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenMdSync(targetPdfName, targetBookPage)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Columns className="w-3 h-3" />
+                    <span>MD सिंक</span>
+                  </button>
+                )}
+                {targetRow && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenModal(targetRow, mergedMatches)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3 text-amber-300" />
+                    <span>१०-स्तम्भ विवरण</span>
+                  </button>
+                )}
+                {targetRow && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCompare(targetRow)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 text-[11px] font-semibold cursor-pointer"
+                  >
+                    <GitCompare className="w-3 h-3" />
+                    <span>तुलना</span>
+                  </button>
+                )}
+                {onOpenReportTools && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenReportTools({
+                        tab: 'report',
+                        topic: submittedQuery || query,
+                        factsOrNotes: `${aiResult.confirmedPdfName || ''}${aiResult.pageLabel ? ` (${aiResult.pageLabel})` : ''}: ${aiResult.answerNepali}`,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <ClipboardList className="w-3 h-3" />
+                    <span>रिपोर्ट बनाऊ</span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* Matching शब्दार्थ / शब्दकोश Cards (shown only after typing and pressing खोज्नुहोस्) */}
+      {kindFilter === 'sabdartha' && (
+        <div className="pt-2 border-t border-amber-200/80 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-bold text-amber-950 flex-wrap">
+              <Book className="w-4 h-4 text-amber-600 shrink-0" />
+              <span>
+                {hasSubmittedQuery ? (
+                  <>
+                    “{submittedQuery.trim()}” शब्दार्थ नतिजा:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshMatches.length)}</strong> शब्द
+                  </>
+                ) : (
+                  <>
+                    नेपाली बृहत् तथा भूमि शब्दकोश:{' '}
+                    <strong className="text-amber-800">{toDevaDigits(sabdakoshScopedEntries.length)}</strong> शब्द उपलब्ध
+                  </>
+                )}
+              </span>
+              <div className="inline-flex items-center bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => handleSelectSabdakoshSource('all')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    visualSabdakoshSourceFilter === 'all'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  दुवै शब्दकोश
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSabdakoshSource('bhumi')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    visualSabdakoshSourceFilter === 'bhumi'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  भूमि शब्दकोश
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectSabdakoshSource('brihat')}
+                  className={`px-2 py-0.5 rounded font-semibold cursor-pointer ${
+                    visualSabdakoshSourceFilter === 'brihat'
+                      ? 'bg-amber-700 text-white'
+                      : 'text-amber-900 hover:bg-amber-200/60'
+                  }`}
+                >
+                  नेपाली बृहत् शब्दकोश
+                </button>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleSelectKindFilter('all')}
+              className="text-[11px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+            >
+              दफा खोजमा फर्कनुहोस् ✕
+            </button>
+          </div>
+
+          {!hasSubmittedQuery && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs text-amber-950 space-y-2">
+              <div className="font-semibold">
+                नेपाली वा Phonetic English शब्द टाइप गरी माथिको <strong>“खोज्नुहोस्”</strong> (वा Enter) थिच्नुहोस्।
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="text-amber-800 font-semibold">उदाहरण खोज:</span>
+                {['malpot', 'jagga', 'adhikar', 'नापी', 'हदबन्दी'].map(ex => (
+                  <button
+                    key={ex}
+                    type="button"
+                    onClick={() => {
+                      setQuery(ex);
+                      setSubmittedQuery(ex);
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white hover:bg-amber-100 text-amber-900 border border-amber-200 font-medium cursor-pointer"
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {hasSubmittedQuery && sabdakoshMatches.length > 0 && (
+          <div className="grid grid-cols-1 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
+            {sabdakoshMatches.slice(0, 40).map(({ entry, matchType }) => {
+              const isSpeaking = speakingSabdakoshId === entry.id;
+              return (
+                <div
+                  key={entry.id}
+                  className={`rounded-xl border p-3 sm:p-4 space-y-2 transition-all shadow-2xs ${
+                    matchType === 'exact'
+                      ? 'border-emerald-400 bg-gradient-to-br from-emerald-50/70 via-white to-amber-50/30 ring-1 ring-emerald-200/70'
+                      : 'border-amber-300/80 bg-gradient-to-br from-amber-50/70 via-white to-amber-50/30'
+                  }`}
+                >
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded-md text-[11px] font-extrabold bg-amber-200 text-amber-950 border border-amber-300">
+                          शब्दार्थ
+                        </span>
+                        {matchType === 'exact' && submittedQuery.trim().length > 0 && (
+                          <span className="px-2 py-0.5 rounded-md text-[10px] font-extrabold bg-emerald-600 text-white">
+                            सटीक अर्थ (Exact)
+                          </span>
+                        )}
+                        <h4 className="font-extrabold text-sm sm:text-base text-slate-950">
+                          {entry.word}
+                        </h4>
+                        {entry.romanized && (
+                          <span className="text-xs font-mono text-slate-600 font-medium">
+                            ({entry.romanized})
+                          </span>
+                        )}
+                        {entry.englishTerm && (
+                          <span className="text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 px-1.5 py-0.5 rounded">
+                            {entry.englishTerm}
+                          </span>
+                        )}
+                        {entry.category && (
+                          <span className="text-[10px] font-bold text-amber-800 bg-amber-100/80 border border-amber-200 px-1.5 py-0.5 rounded">
+                            {entry.category}
+                          </span>
+                        )}
+                      </div>
+
+                      {entry.referenceLaw && (
+                        <div className="text-[11px] font-semibold text-indigo-800">
+                          कानुनी सन्दर्भ: {entry.referenceLaw}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Action Buttons: TTS Audio & PDF Link */}
+                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (isSpeaking) {
+                            stopSabdakoshSpeech();
+                            setSpeakingSabdakoshId(null);
+                          } else {
+                            setSpeakingSabdakoshId(entry.id);
+                            speakSabdakoshEntry(entry, {
+                              onStart: () => setSpeakingSabdakoshId(entry.id),
+                              onEnd: () => setSpeakingSabdakoshId(null),
+                              onError: () => setSpeakingSabdakoshId(null),
+                            });
+                          }
+                        }}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer shadow-sm active:scale-95 ${
+                          isSpeaking
+                            ? 'bg-rose-600 hover:bg-rose-500 text-white animate-pulse'
+                            : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                        }`}
+                        title="शब्द र यसको नेपाली अर्थ आवाजमा सुन्नुहोस् (TTS)"
+                      >
+                        {isSpeaking ? (
+                          <>
+                            <VolumeX className="w-3.5 h-3.5 text-amber-200" />
+                            <span>रोक्नुहोस्</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="w-3.5 h-3.5" />
+                            <span>आवाजमा सुन्नुहोस्</span>
+                          </>
+                        )}
+                      </button>
+
+                      {entry.pdfPath && entry.page && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenPdf(
+                              entry.pdfPath!,
+                              String(entry.page || '1'),
+                              entry.word
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+                          title="शब्दकोशको मूल PDF पृष्ठ खोल्नुहोस्"
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>PDF पृ. {entry.page}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Definition / Meaning text */}
+                  <p className="text-xs sm:text-sm text-slate-800 leading-relaxed bg-white/95 rounded-lg border border-amber-200/60 p-2.5">
+                    {entry.meaningNepali}
+                  </p>
+
+                  {entry.examples && entry.examples.length > 0 && (
+                    <div className="text-[11px] text-slate-600 bg-amber-50/60 rounded px-2.5 py-1 space-y-0.5">
+                      <span className="font-semibold text-slate-700">थप विवरण / उदाहरण: </span>
+                      {entry.examples.join(' · ')}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          )}
+          {hasSubmittedQuery && sabdakoshMatches.length === 0 && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900">
+              “{submittedQuery.trim()}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को नेपाली वा Phonetic English शब्द टाइप गरी खोज्नुहोस्।
             </div>
           )}
         </div>
       )}
 
-      {/* Local PDF Structure Matches:
+      {/* Local PDF Structure Matches (only when not in exclusive शब्दार्थ mode):
           - If NO valid Gemini key: strictly Header Title + PDF/Page location ONLY (no summary text)
           - If valid Gemini key: shown as supporting matched PDF structure list */}
-      {hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || searchResult.totalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
+      {kindFilter !== 'sabdartha' && hasSubmittedQuery && (!aiResult || aiResult.mode === 'pdf-only' || effectiveTotalMatches > 0 || searchResult.pdfSummaryMatches.length > 0) && (
         <div className="pt-2 border-t border-slate-100 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-semibold text-slate-800 tabular-nums flex-wrap">
+              {searchResult.scopeBadge && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 text-amber-900 border border-amber-300 text-[11px] font-bold">
+                  <Folder className="w-3 h-3 text-amber-700" />
+                  <span>खोज क्षेत्र: {searchResult.scopeBadge}</span>
+                </span>
+              )}
               <span>
-                PDF संरचना नतिजा: <strong className="text-indigo-700">{toDevaDigits(searchResult.totalMatches)}</strong> रेकर्ड
+                PDF संरचना नतिजा: <strong className="text-indigo-700">{toDevaDigits(effectiveTotalMatches)}</strong> रेकर्ड
               </span>
               {searchResult.pdfSummaryMatches.length > 0 && (
                 <>
@@ -740,11 +1913,11 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               )}
               <span className="text-slate-300">·</span>
               <span>
-                <strong className="text-rose-700">{toDevaDigits(searchResult.pdfCount)}</strong> PDF कागजात
+                <strong className="text-rose-700">{toDevaDigits(effectivePdfCount)}</strong> PDF कागजात
               </span>
             </div>
             <span className="text-[11px] text-slate-500">
-              {isSignedIn
+              {canUseGeminiAi
                 ? useGoogleSearch
                   ? 'विस्तृत उत्तरका लागि "खोज्नुहोस्" थिच्नुहोस् (PDF + बाह्य इन्टरनेट)'
                   : 'विस्तृत उत्तरका लागि "खोज्नुहोस्" थिच्नुहोस् (PDF मात्र)'
@@ -845,12 +2018,31 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
             </div>
           )}
 
-          {searchResult.totalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
-            <div className="rounded-lg bg-slate-50 border border-slate-200 p-4 text-center text-xs text-slate-500">
-              “{submittedQuery}” सँग मिल्दो कुनै दफा, धारा, अनुसूची वा PDF सारांश संग्रहमा फेला परेन।
-              {!useGoogleSearch && ' PDF + बाह्य इन्टरनेटबाट खोज्न "बाह्य इन्टरनेट" चेकमार्कमा टिक लगाउनुहोस्।'}
+          {effectiveTotalMatches === 0 && searchResult.pdfSummaryMatches.length === 0 ? (
+            <div className="rounded-lg bg-slate-50 border border-slate-200 p-4 space-y-2.5 text-center text-xs text-slate-500">
+              <div>
+                {localAiResult?.abstained && localAiResult.spokenReply
+                  ? localAiResult.spokenReply
+                  : `“${submittedQuery}” सँग मिल्दो कुनै दफा, धारा, अनुसूची वा PDF सारांश संग्रहमा फेला परेन।`}
+                {!useGoogleSearch && ' PDF + बाह्य इन्टरनेटबाट खोज्न "बाह्य इन्टरनेट" चेकमार्कमा टिक लगाउनुहोस्।'}
+              </div>
+              {!localAiLoading && (!localAiResult || localAiResult.items.length === 0) && (
+                <div className="text-left">
+                  <SearchFeedbackControls
+                    source="quickfinder"
+                    query={submittedQuery}
+                    scopeBadge={localAiResult?.scope.scopeDecision.scopeBadge || 'सबै PDF'}
+                    scopeTier={localAiResult?.scope.scopeDecision.tier}
+                    items={[]}
+                    documents={documents || []}
+                    onRetryQuery={() => {
+                      void runLocalAiEngine(submittedQuery);
+                    }}
+                  />
+                </div>
+              )}
             </div>
-          ) : searchResult.totalMatches > 0 ? (
+          ) : effectiveTotalMatches > 0 ? (
             <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
               {displayedMatches.map((row, idx) => {
                 const isAnu = isAnusuchiRow(row);
@@ -865,9 +2057,10 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 const physPage = toPhysicalPdfPage(row.pdf_path, devaToNum(rawPage));
                 const dafaRec = rowDafaMap.get(row);
                 const cleanSumText = buildRowSummarySearchText(dafaRec);
-                const displaySummaryText = getMatchedSummaryDisplayText(dafaRec, submittedQuery, 260);
+                const activeMatchQ = searchResult.effectiveQuery || submittedQuery;
+                const displaySummaryText = getMatchedSummaryDisplayText(dafaRec, activeMatchQ, 260);
                 const hasCleanSummary = Boolean(displaySummaryText);
-                const summaryMatched = Boolean(cleanSumText && hasSummaryMatch(submittedQuery, cleanSumText));
+                const summaryMatched = Boolean(cleanSumText && hasSummaryMatch(activeMatchQ, cleanSumText));
                 const matchMeta = searchResult.matchMetaByRow.get(row);
                 const highlightText = isAnu
                   ? [anuId, anuTitle].filter(Boolean).join(' ')
@@ -1015,7 +2208,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => onOpenModal(row, searchResult.matches)}
+                          onClick={() => onOpenModal(row, mergedMatches)}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold transition-colors cursor-pointer"
                           title="१०-स्तम्भ विवरण हेर्नुहोस्"
                         >
@@ -1037,7 +2230,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 );
               })}
 
-              {searchResult.totalMatches > limit && (
+              {effectiveTotalMatches > limit && (
                 <div className="pt-1 flex justify-center">
                   <button
                     type="button"
@@ -1045,7 +2238,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                     className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold cursor-pointer"
                   >
                     <BookOpen className="w-3.5 h-3.5" />
-                    <span>थप नतिजा देखाउनुहोस् ({toDevaDigits(searchResult.totalMatches - limit)} बाँकी)</span>
+                    <span>थप नतिजा देखाउनुहोस् ({toDevaDigits(effectiveTotalMatches - limit)} बाँकी)</span>
                   </button>
                 </div>
               )}

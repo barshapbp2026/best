@@ -12,8 +12,8 @@ const RATE_LIMIT_COOLDOWN_MS = 65_000;
 const TRANSIENT_COOLDOWN_MS = 90_000;
 const INVALID_KEY_COOLDOWN_MS = 10 * 60_000;
 const MODEL_OVERLOAD_COOLDOWN_MS = 60_000;
-const DEFAULT_ATTEMPT_TIMEOUT_MS = 10_800;
-const DEFAULT_FAILOVER_BUDGET_MS = 18_000;
+const DEFAULT_ATTEMPT_TIMEOUT_MS = 11_500;
+const DEFAULT_FAILOVER_BUDGET_MS = 38_000;
 
 export interface FailoverOptions {
   timeoutMs?: number;
@@ -382,10 +382,40 @@ export function mapGeminiErrorToHttp(
     };
   }
 
+  if (
+    status === 503 ||
+    msgIncludes(rawMessage, 'UNAVAILABLE') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('try again later')
+  ) {
+    return {
+      status: 503,
+      message:
+        'Gemini AI सर्भरमा हाल अत्यधिक चाप (503 High Demand) छ। कृपया केही सेकेन्डपछि पुनः प्रयास गर्नुहोस्।',
+    };
+  }
+
+  let cleanTail = rawMessage;
+  try {
+    const jIdx = rawMessage.indexOf('{');
+    if (jIdx >= 0) {
+      const parsed = JSON.parse(rawMessage.slice(jIdx));
+      const innerMsg = parsed?.error?.message || parsed?.message;
+      if (innerMsg) cleanTail = String(innerMsg);
+    }
+  } catch {
+    // keep rawMessage
+  }
+
   return {
     status: status >= 400 && status < 600 ? status : 500,
-    message: `सारांश तयार गर्न असफल भयो: ${rawMessage}`,
+    message: `Gemini AI अनुरोध पूरा हुन सकेन: ${cleanTail.slice(0, 220)}`,
   };
+}
+
+function msgIncludes(text: string, needle: string): boolean {
+  return text.includes(needle);
 }
 
 /**
@@ -439,7 +469,7 @@ export async function runWithGeminiKeyFailover<T>(
   for (const { key: apiKey, slotLabel } of candidateSlots) {
     if (attempts >= maxAttempts) break;
     const elapsedTotal = Date.now() - startedAllAt;
-    if (lastError && (elapsedTotal >= failoverBudgetMs || failoverBudgetMs - elapsedTotal < 10_500)) {
+    if (lastError && (elapsedTotal >= failoverBudgetMs || failoverBudgetMs - elapsedTotal < 2_000)) {
       break;
     }
     attempts++;

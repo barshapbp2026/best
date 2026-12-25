@@ -55,9 +55,50 @@ export function buildCanonicalSectionKey(
   return `${(row.section_id || '').trim()}||${(row.anusuchi_id || '').trim()}||${(row.title_page || '').trim()}`;
 }
 
+const ANUSUCHI_NORM_CACHE = new Map<string, string>();
+const SECTION_NORM_CACHE = new Map<string, string>();
+const MAX_LOOKUP_NORM_CACHE = 8000;
+
+export function normalizeAnusuchiLookupKey(raw: string | undefined | null): string {
+  if (!raw) return '';
+  const input = String(raw);
+  const hit = ANUSUCHI_NORM_CACHE.get(input);
+  if (hit !== undefined) return hit;
+
+  const ascii = input
+    .replace(/[\u0966-\u096F]/g, ch => String(ch.charCodeAt(0) - 0x0966))
+    .trim()
+    .toLowerCase();
+  if (!ascii) {
+    ANUSUCHI_NORM_CACHE.set(input, '');
+    return '';
+  }
+  const stripped = ascii
+    .replace(
+      /^(?:अनुसूची|anusuchi|schedule)\s*[:.\-–]?\s*/gi,
+      ''
+    )
+    .replace(/[\s.।,:;\-–_()[\]]+/g, '');
+  const out = !stripped
+    ? /अनुसूची|anusuchi|schedule/i.test(ascii)
+      ? 'anu_generic'
+      : ''
+    : `anu_${stripped}`;
+
+  if (ANUSUCHI_NORM_CACHE.size >= MAX_LOOKUP_NORM_CACHE) {
+    ANUSUCHI_NORM_CACHE.clear();
+  }
+  ANUSUCHI_NORM_CACHE.set(input, out);
+  return out;
+}
+
 export function normalizeSectionLookupKey(raw: string | undefined | null): string {
   if (!raw) return '';
-  const ascii = String(raw)
+  const input = String(raw);
+  const hit = SECTION_NORM_CACHE.get(input);
+  if (hit !== undefined) return hit;
+
+  const ascii = input
     .replace(/[\u0966-\u096F]/g, ch => String(ch.charCodeAt(0) - 0x0966))
     .trim()
     .toLowerCase();
@@ -68,8 +109,13 @@ export function normalizeSectionLookupKey(raw: string | undefined | null): strin
       ''
     )
     .replace(/[\s.।,:;\-–_()[\]]+/g, '');
-  if (!stripped) return '';
-  return isAnusuchi ? `anu_${stripped}` : stripped;
+  const out = !stripped ? '' : isAnusuchi ? `anu_${stripped}` : stripped;
+
+  if (SECTION_NORM_CACHE.size >= MAX_LOOKUP_NORM_CACHE) {
+    SECTION_NORM_CACHE.clear();
+  }
+  SECTION_NORM_CACHE.set(input, out);
+  return out;
 }
 
 export function canonicalPdfSlugForLookup(nameOrPath: string | undefined | null): string {
@@ -96,6 +142,7 @@ export interface CanonicalDafaLookupIndex<T extends {
   exactMap: Map<string, T>;
   secOnlyMap: Map<string, T>;
   normMap: Map<string, T>;
+  anuOnlyMap: Map<string, T>;
 }
 
 export function buildCanonicalDafaLookupIndex<T extends {
@@ -112,6 +159,8 @@ export function buildCanonicalDafaLookupIndex<T extends {
   const exactMap = new Map<string, T>();
   const secOnlyMap = new Map<string, T>();
   const normMap = new Map<string, T>();
+  const anuOnlyMap = new Map<string, T>();
+  const anuRecordsByPdf = new Map<string, T[]>();
   for (const rec of records) {
     if (!rec) continue;
     const pdfKey = canonicalPdfSlugForLookup(rec.pdfName || rec.pdfPath);
@@ -134,14 +183,36 @@ export function buildCanonicalDafaLookupIndex<T extends {
     }
 
     const secNorm = normalizeSectionLookupKey(rec.sectionId || rec.titleName);
-    const anuNorm = normalizeSectionLookupKey(rec.anusuchiId);
+    const anuSource =
+      anuStr || (/^(?:अनुसूची|anusuchi|schedule)/i.test(secStr) ? secStr : '');
+    const anuNorm = normalizeAnusuchiLookupKey(anuSource);
     const normKey = `${pdfKey}||${secNorm}||${anuNorm}`;
     const prevNorm = normMap.get(normKey);
     if (!prevNorm || (!hasRecordUpdafaQuick(prevNorm) && hasRecordUpdafaQuick(rec))) {
       normMap.set(normKey, rec);
     }
+
+    if (anuNorm) {
+      const anuKey = `${pdfKey}||${anuNorm}`;
+      const prevAnu = anuOnlyMap.get(anuKey);
+      if (!prevAnu || (!hasRecordUpdafaQuick(prevAnu) && hasRecordUpdafaQuick(rec))) {
+        anuOnlyMap.set(anuKey, rec);
+      }
+      let list = anuRecordsByPdf.get(pdfKey);
+      if (!list) {
+        list = [];
+        anuRecordsByPdf.set(pdfKey, list);
+      }
+      list.push(rec);
+    }
   }
-  return { exactMap, secOnlyMap, normMap };
+  for (const [pdfKey, list] of anuRecordsByPdf.entries()) {
+    const genericKey = `${pdfKey}||anu_generic`;
+    if (!anuOnlyMap.has(genericKey) && list.length === 1) {
+      anuOnlyMap.set(genericKey, list[0]);
+    }
+  }
+  return { exactMap, secOnlyMap, normMap, anuOnlyMap };
 }
 
 const canonicalLookupIndexCache = new WeakMap<
@@ -168,6 +239,12 @@ export function getCachedCanonicalDafaLookupIndex<T extends {
   return built;
 }
 
+const canonicalRowRecordCache = new WeakMap<
+  CanonicalDafaLookupIndex<any>,
+  WeakMap<object, unknown>
+>();
+const MISSING_RECORD_SENTINEL = Symbol('missing_dafa_record');
+
 export function findBestDafaRecordForRow<T extends {
   docId: string;
   pdfName?: string;
@@ -188,12 +265,31 @@ export function findBestDafaRecordForRow<T extends {
   canonicalIndex?: CanonicalDafaLookupIndex<T>
 ): T | undefined {
   if (!cachedDafaMap || cachedDafaMap.size === 0) return undefined;
+
+  let rowMap: WeakMap<object, unknown> | undefined;
+  if (canonicalIndex && row && typeof row === 'object') {
+    rowMap = canonicalRowRecordCache.get(canonicalIndex);
+    if (!rowMap) {
+      rowMap = new WeakMap<object, unknown>();
+      canonicalRowRecordCache.set(canonicalIndex, rowMap);
+    } else if (rowMap.has(row)) {
+      const hit = rowMap.get(row);
+      return hit === MISSING_RECORD_SENTINEL ? undefined : (hit as T);
+    }
+  }
+
   const direct = cachedDafaMap.get(buildDafaSummaryDocId(row));
-  if (direct && hasRecordUpdafaQuick(direct)) return direct;
+  if (direct && hasRecordUpdafaQuick(direct)) {
+    rowMap?.set(row, direct);
+    return direct;
+  }
 
   if (!canonicalIndex) return direct;
   const pdfKey = canonicalPdfSlugForLookup(row.pdf_name || row.pdf_path);
-  if (!pdfKey) return direct;
+  if (!pdfKey) {
+    rowMap?.set(row, direct ?? MISSING_RECORD_SENTINEL);
+    return direct;
+  }
 
   const secStr = (row.section_id || '').trim();
   const anuStr = (row.anusuchi_id || '').trim();
@@ -205,8 +301,12 @@ export function findBestDafaRecordForRow<T extends {
   const secOnlyKey = `${pdfKey}||${secStr}||${anuStr}`;
   const secMatch = canonicalIndex.secOnlyMap.get(secOnlyKey);
 
-  const normKey = `${pdfKey}||${normalizeSectionLookupKey(row.section_id || row.title_name)}||${normalizeSectionLookupKey(row.anusuchi_id)}`;
+  const anuSource =
+    anuStr || (/^(?:अनुसूची|anusuchi|schedule)/i.test(secStr) ? secStr : '');
+  const anuNorm = normalizeAnusuchiLookupKey(anuSource);
+  const normKey = `${pdfKey}||${normalizeSectionLookupKey(row.section_id || row.title_name)}||${anuNorm}`;
   const normMatch = canonicalIndex.normMap.get(normKey);
+  const anuMatch = anuNorm ? canonicalIndex.anuOnlyMap.get(`${pdfKey}||${anuNorm}`) : undefined;
 
   const fallback =
     exactMatch && hasRecordUpdafaQuick(exactMatch)
@@ -215,16 +315,24 @@ export function findBestDafaRecordForRow<T extends {
         ? secMatch
         : normMatch && hasRecordUpdafaQuick(normMatch)
           ? normMatch
-          : exactMatch || secMatch || normMatch;
+          : anuMatch && hasRecordUpdafaQuick(anuMatch)
+            ? anuMatch
+            : exactMatch || secMatch || normMatch || anuMatch;
 
-  if (!direct) return fallback;
-  if (fallback && !hasRecordUpdafaQuick(direct) && hasRecordUpdafaQuick(fallback)) {
-    return {
+  let resolved: T | undefined;
+  if (!direct) {
+    resolved = fallback;
+  } else if (fallback && !hasRecordUpdafaQuick(direct) && hasRecordUpdafaQuick(fallback)) {
+    resolved = {
       ...direct,
       updafaSummary: fallback.updafaSummary,
       updafaItems: fallback.updafaItems,
     };
+  } else {
+    resolved = direct;
   }
-  return direct;
+
+  rowMap?.set(row, resolved ?? MISSING_RECORD_SENTINEL);
+  return resolved;
 }
 

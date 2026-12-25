@@ -3,7 +3,7 @@ import {
   FileText, Search, Download, FileSpreadsheet, Eye,
   Sparkles, Columns, ArrowRight, FolderTree, RefreshCw, CheckCircle2, X
 } from 'lucide-react';
-import { LegalRow, DocumentSummary, StoredDafaSummaryRecord, StoredPdfSummaryRecord, ExternalAiModalTarget } from '../types';
+import { LegalRow, DocumentSummary, StoredDafaSummaryRecord, StoredPdfSummaryRecord, ExternalAiModalTarget, SabdakoshEntry } from '../types';
 import type { DocSummaryCoverage, FolderSummaryCoverage } from '../utils/summaryCoverage';
 import { FolderQuickSearch } from './FolderQuickSearch';
 import { DocumentCardQuickSearch } from './DocumentCardQuickSearch';
@@ -22,9 +22,14 @@ import {
 } from '../utils/urlUtils';
 import { toPhysicalPdfPage } from '../utils/pdfPageMap';
 import { devaToNum } from '../utils/markdownUtils';
+import {
+  filterDocsBySubfolderStrict,
+  filterRowsBySubfolderStrict,
+} from '../utils/zeroRandomnessGate';
 import { FontSizeControls } from './FontSizeControls';
 import { FontSizeScope } from '../context/FontSizeContext';
-import { AdSlot } from './AdSlot';
+import { AdsterraBanner } from './AdsterraBanner';
+import { AdsterraNativeBanner } from './AdsterraNativeBanner';
 import {
   buildPdfSummaryLookupByRow,
   buildRowSummarySearchText,
@@ -180,6 +185,7 @@ export interface UnifiedFolderViewProps {
   documents: DocumentSummary[];
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
+  sabdakoshEntries?: SabdakoshEntry[];
   docStatusByPath?: Map<string, DocSummaryCoverage>;
   folderStatus?: FolderSummaryCoverage;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
@@ -188,6 +194,7 @@ export interface UnifiedFolderViewProps {
   onOpenCompare?: (row: LegalRow) => void;
   onSummarizePdf?: (docPath: string, page?: string) => void;
   onOpenPurjaPrakriya?: () => void;
+  onOpenHalsabikPrakriya?: () => void;
   isAdminOrOwner?: boolean;
   onOpenExternalAiModal?: (target: ExternalAiModalTarget) => void;
 }
@@ -201,6 +208,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   documents,
   cachedDafaMap,
   cachedPdfSummaries,
+  sabdakoshEntries = [],
   docStatusByPath,
   folderStatus,
   onOpenPdf,
@@ -209,6 +217,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   onOpenCompare,
   onSummarizePdf,
   onOpenPurjaPrakriya,
+  onOpenHalsabikPrakriya,
   isAdminOrOwner = false,
   onOpenExternalAiModal,
 }) => {
@@ -270,32 +279,88 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(100);
 
-  // Precompute row -> cachedDafaRecord map once per folderRows/cachedDafaMap update
-  const rowDafaMap = useMemo(() => {
-    const m = new Map<LegalRow, StoredDafaSummaryRecord>();
-    if (!cachedDafaMap) return m;
-    const canonicalIdx = getCachedCanonicalDafaLookupIndex(cachedDafaMap);
-    for (const r of folderRows) {
-      const rec = findBestDafaRecordForRow(r, cachedDafaMap, canonicalIdx);
-      if (rec) m.set(r, rec);
-    }
-    return m;
-  }, [folderRows, cachedDafaMap]);
+  // Strict subfolder isolation: when a subfolder is selected, ONLY its PDFs & rows are shown/searched.
+  const visibleFolderDocs = useMemo(
+    () => filterDocsBySubfolderStrict(folderDocs, selectedSubfolder),
+    [folderDocs, selectedSubfolder]
+  );
 
-  // Precompute doc.filename -> { rows, sections, schedules } map for instant card & dropdown renders
+  const visibleFolderRows = useMemo(() => {
+    if (selectedSubfolder === 'all') return folderRows;
+    const allowedPaths = new Set(visibleFolderDocs.map(d => d.path));
+    return filterRowsBySubfolderStrict(folderRows, selectedSubfolder, allowedPaths);
+  }, [folderRows, selectedSubfolder, visibleFolderDocs]);
+
+  const canonicalDafaIdx = useMemo(
+    () => (cachedDafaMap ? getCachedCanonicalDafaLookupIndex(cachedDafaMap) : undefined),
+    [cachedDafaMap]
+  );
+
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (r: LegalRow): StoredDafaSummaryRecord | undefined =>
+        cachedDafaMap ? findBestDafaRecordForRow(r, cachedDafaMap, canonicalDafaIdx) : undefined,
+    }),
+    [cachedDafaMap, canonicalDafaIdx]
+  );
+
+  // Precompute doc.filename -> { rows, sections, schedules } map in O(R) for instant card & dropdown renders
   const docStatsMap = useMemo(() => {
+    const grouped = new Map<string, LegalRow[]>();
+    for (const r of folderRows) {
+      const key = (r.pdf_name || '').trim().normalize('NFC');
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key)!.push(r);
+    }
     const map = new Map<string, { rows: LegalRow[]; sections: number; schedules: number }>();
     for (const doc of folderDocs) {
-      const rows = folderRows.filter(r => matchesDocName(r.pdf_name, doc.filename));
-      const sections = rows.length > 0 ? rows.filter(r => r.section_id && !isAnusuchiRow(r)).length : doc.totalSections;
-      const schedules = rows.length > 0 ? rows.filter(r => isAnusuchiRow(r)).length : doc.totalSchedules;
+      const exactKey = (doc.filename || '').trim().normalize('NFC');
+      let rows = grouped.get(exactKey);
+      if (!rows) {
+        rows = [];
+        for (const [k, list] of grouped.entries()) {
+          if (matchesDocName(k, doc.filename)) {
+            rows.push(...list);
+          }
+        }
+      }
+      let sections = 0;
+      let schedules = 0;
+      if (rows.length > 0) {
+        for (const r of rows) {
+          if (isAnusuchiRow(r)) schedules++;
+          else if (r.section_id) sections++;
+        }
+      } else {
+        sections = doc.totalSections;
+        schedules = doc.totalSchedules;
+      }
       map.set(doc.filename, { rows, sections, schedules });
     }
     return map;
   }, [folderDocs, folderRows]);
 
-  // Precompute subfolder stats for instant subfolder pill rendering
+  // Precompute subfolder stats in O(D + R) single pass for instant folder switch & pill rendering
   const subfolderStatsMap = useMemo(() => {
+    const docsBySf = new Map<string, DocumentSummary[]>();
+    for (const d of folderDocs) {
+      const sf = d.subfolderName || '';
+      if (!sf) continue;
+      let list = docsBySf.get(sf);
+      if (!list) {
+        list = [];
+        docsBySf.set(sf, list);
+      }
+      list.push(d);
+    }
+
+    const rowCountBySf = new Map<string, number>();
+    for (const r of folderRows) {
+      const sf = r.subfolder_name || '';
+      if (!sf) continue;
+      rowCountBySf.set(sf, (rowCountBySf.get(sf) || 0) + 1);
+    }
+
     const map = new Map<
       string,
       {
@@ -310,8 +375,8 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
       }
     >();
     for (const sf of subfolders) {
-      const sfDocs = folderDocs.filter(d => d.subfolderName === sf);
-      const sfRowsCount = folderRows.filter(r => r.subfolder_name === sf).length;
+      const sfDocs = docsBySf.get(sf) || [];
+      const sfRowsCount = rowCountBySf.get(sf) || 0;
       let completeCount = 0;
       let pdfReadyCount = 0;
       let dafaReadyCount = 0;
@@ -547,6 +612,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
           allRows={allRows}
           cachedDafaMap={cachedDafaMap}
           onOpenPdf={onOpenPdf}
+          isAdminOrOwner={isAdminOrOwner}
         />
       )}
 
@@ -592,21 +658,23 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
 
           <div className="space-y-2.5 pt-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
-                <span>
-                  दफा/शीर्षक: <strong className="text-slate-900">{toDevaNum(totalSections)}</strong>
-                </span>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <span>
-                  अनुसूची: <strong className="text-slate-900">{toDevaNum(totalSchedules)}</strong>
-                </span>
-                <span aria-hidden="true" className="text-slate-300">·</span>
-                <span>
-                  कुल रेकर्ड: <strong className="text-slate-900">{toDevaNum(folderRows.length)}</strong>
-                </span>
-              </div>
+              {isAdminOrOwner && (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
+                  <span>
+                    दफा/शीर्षक: <strong className="text-slate-900">{toDevaNum(totalSections)}</strong>
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span>
+                    अनुसूची: <strong className="text-slate-900">{toDevaNum(totalSchedules)}</strong>
+                  </span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span>
+                    कुल रेकर्ड: <strong className="text-slate-900">{toDevaNum(folderRows.length)}</strong>
+                  </span>
+                </div>
+              )}
 
-              {folderStatus && folderStatus.totalDocs > 0 && (
+              {isAdminOrOwner && folderStatus && folderStatus.totalDocs > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
                   <span
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
@@ -707,6 +775,19 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
               </div>
             )}
 
+            {onOpenHalsabikPrakriya && (folderId === '५.' || folderId === '१२.') && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={onOpenHalsabikPrakriya}
+                  className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-cyan-50 hover:bg-cyan-100 text-cyan-950 border border-cyan-200 transition-colors cursor-pointer"
+                >
+                  <span>१४. हालसाविक गर्ने प्रक्रिया (अमिन कार्यविधि, निवेदन ढाँचा र अभिलेख भिडान) खोल्नुहोस्</span>
+                  <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                </button>
+              </div>
+            )}
+
             {/* Clean Action Button + Compact Unique Folder Search Bar Right Outside It */}
             <div className="flex flex-col lg:flex-row lg:items-start gap-2">
               {onSummarizePdf && (
@@ -729,13 +810,15 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
 
               <div className="flex-1 min-w-0">
                 <FolderQuickSearch
+                  isAdminOrOwner={isAdminOrOwner}
                   folderId={folderId}
-                  folderName={folderName}
+                  folderName={selectedSubfolder !== 'all' ? selectedSubfolder : folderName}
                   themeColor={themeColor}
-                  folderRows={folderRows}
-                  documents={folderDocs}
+                  folderRows={visibleFolderRows}
+                  documents={visibleFolderDocs}
                   cachedDafaMap={cachedDafaMap}
                   cachedPdfSummaries={cachedPdfSummaries}
+                  sabdakoshEntries={sabdakoshEntries}
                   onOpenModal={onOpenModal}
                   onOpenPdf={onOpenPdf}
                   onOpenMdSync={onOpenMdSync}
@@ -837,6 +920,9 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
         </div>
       )}
 
+      {/* In-Content Display Banner between Folder Header/Subfolders and Acts List */}
+      {folderDocs.length > 0 && <AdsterraBanner slot="in-content" />}
+
       {/* 3. Clean Document List */}
       <FontSizeScope
         windowId="folder-docs"
@@ -846,10 +932,20 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
           <div className="flex items-center gap-2">
             <FileText className="w-4 h-4 text-slate-500" />
             <h3 className="font-bold text-slate-900 text-xs sm:text-sm">
-              कागजातहरू ({toDevaNum(folderDocs.length)} PDF)
+              {selectedSubfolder !== 'all'
+                ? `${selectedSubfolder} (${toDevaNum(visibleFolderDocs.length)} PDF)`
+                : `कागजातहरू (${toDevaNum(visibleFolderDocs.length)} PDF)`}
             </h3>
           </div>
           <div className="flex items-center gap-2">
+            {selectedSubfolder !== 'all' && (
+              <button
+                onClick={() => handleSubfolderClick('all')}
+                className="text-xs text-slate-600 hover:text-indigo-700 font-semibold cursor-pointer inline-flex items-center gap-1"
+              >
+                <span>सबै सब-फोल्डर ({toDevaNum(folderDocs.length)})</span>
+              </button>
+            )}
             {selectedDoc !== 'all' && (
               <button
                 onClick={() => setSelectedDoc('all')}
@@ -864,7 +960,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
-          {folderDocs.map((doc, docIdx) => {
+          {visibleFolderDocs.map((doc, docIdx) => {
             const isSelected = selectedDoc === doc.filename;
             const stat = docStatsMap.get(doc.filename);
             const docRows = stat?.rows || [];
@@ -916,7 +1012,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                     </span>
                   </div>
 
-                  {docStatus && (
+                  {isAdminOrOwner && docStatus && (
                     <div className="flex flex-wrap items-center gap-1 text-[10px] font-semibold pt-0.5 tabular-nums">
                       <span
                         className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border ${
@@ -966,6 +1062,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
 
                   {/* Compact Per-PDF Search Tool (Searches Strictly Inside This PDF Only) */}
                   <DocumentCardQuickSearch
+                    isAdminOrOwner={isAdminOrOwner}
                     folderName={folderName}
                     pdfName={doc.filename}
                     pdfPath={doc.path}
@@ -1020,9 +1117,9 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
         </div>
       </FontSizeScope>
 
-      {/* Ad Slot #2: Mid-Content Native / Banner between Document Cards and 10-Column Table */}
+      {/* Native Sponsored Banner in the middle between Acts List and Sections Table */}
       {folderDocs.length > 0 && folderRows.length > 0 && (
-        <AdSlot slotId="in-content-banner" />
+        <AdsterraNativeBanner />
       )}
 
       {/* 4. Filter & Search Controls */}
@@ -1037,8 +1134,12 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
             onChange={e => setSelectedDoc(e.target.value)}
             className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 bg-white focus:outline-none focus:border-indigo-500 text-slate-800 font-medium"
           >
-            <option value="all">सबै {toDevaNum(folderDocs.length)} कागजातहरू ({toDevaNum(folderRows.length)} रेकर्ड)</option>
-            {folderDocs.map(d => {
+            <option value="all">
+              {selectedSubfolder !== 'all'
+                ? `${selectedSubfolder} — सबै ${toDevaNum(visibleFolderDocs.length)} कागजातहरू (${toDevaNum(visibleFolderRows.length)} रेकर्ड)`
+                : `सबै ${toDevaNum(visibleFolderDocs.length)} कागजातहरू (${toDevaNum(visibleFolderRows.length)} रेकर्ड)`}
+            </option>
+            {visibleFolderDocs.map(d => {
               const count = docStatsMap.get(d.filename)?.rows.length ?? 0;
               return (
                 <option key={d.path} value={d.filename}>
@@ -1144,35 +1245,60 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="font-bold text-slate-800 text-xs sm:text-sm">
-              {folderName}: १०-स्तम्भ तालिका
+              {folderName}: {isAdminOrOwner ? '१०-स्तम्भ तालिका' : 'दफा तथा अनुसूची सूची'}
             </span>
             <span className="text-xs text-slate-500 font-mono tabular-nums">
               · {toDevaNum(filteredRows.length)} रेकर्ड
             </span>
           </div>
           <div className="flex items-center gap-2 text-[11px] text-slate-500 flex-wrap">
-            <button
-              onClick={async () => {
-                const { exportToCsv } = await import('../utils/exportUtils');
-                exportToCsv(filteredRows, `${exportBaseName}_१०-स्तम्भ.csv`);
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold border border-slate-200 transition-colors cursor-pointer"
-              title="१०-स्तम्भ तालिका CSV डाउनलोड"
-            >
-              <Download className="w-3.5 h-3.5 text-blue-600" />
-              <span>CSV</span>
-            </button>
-            <button
-              onClick={async () => {
-                const { exportToExcel } = await import('../utils/exportUtils');
-                exportToExcel(filteredRows, `${exportBaseName}_१०-स्तम्भ.xlsx`);
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold border border-slate-200 transition-colors cursor-pointer"
-              title="१०-स्तम्भ तालिका Excel डाउनलोड"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-              <span>Excel</span>
-            </button>
+            {onOpenMdSync && folderDocs.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const targetDoc =
+                    selectedDoc !== 'all'
+                      ? selectedDoc
+                      : filteredRows[0]?.pdf_name || folderDocs[0]?.filename || '';
+                  const targetPage =
+                    filteredRows[0]?.anusuchi_print_page || filteredRows[0]?.title_page || '1';
+                  if (targetDoc) onOpenMdSync(targetDoc, targetPage);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold border border-indigo-200 transition-colors cursor-pointer"
+                title="यस फोल्डरको कागजात स्प्लिट (MD + PDF) मा खोल्नुहोस्"
+              >
+                <Columns className="w-3.5 h-3.5 text-indigo-600" />
+                <span>स्प्लिट (MD + PDF)</span>
+              </button>
+            )}
+            {isAdminOrOwner && (
+              <>
+                <button
+                  onClick={async () => {
+                    if (!isAdminOrOwner) return;
+                    const { exportToCsv } = await import('../utils/exportUtils');
+                    exportToCsv(filteredRows, `${exportBaseName}_१०-स्तम्भ.csv`);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold border border-slate-200 transition-colors cursor-pointer"
+                  title="१०-स्तम्भ तालिका CSV डाउनलोड"
+                >
+                  <Download className="w-3.5 h-3.5 text-blue-600" />
+                  <span>CSV</span>
+                </button>
+                <button
+                  onClick={async () => {
+                    if (!isAdminOrOwner) return;
+                    const { exportToExcel } = await import('../utils/exportUtils');
+                    exportToExcel(filteredRows, `${exportBaseName}_१०-स्तम्भ.xlsx`);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold border border-slate-200 transition-colors cursor-pointer"
+                  title="१०-स्तम्भ तालिका Excel डाउनलोड"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Excel</span>
+                </button>
+              </>
+            )}
             {(selectedDoc !== 'all' || selectedSubfolder !== 'all' || searchTerm || submittedSearchTerm || typeFilter !== 'all') && (
               <button
                 onClick={handleClearFilters}
@@ -1189,27 +1315,161 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse text-xs">
             <thead>
-              <tr className="bg-slate-100/80 text-slate-700 border-b border-slate-200 whitespace-nowrap">
-                <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">क्र.सं.</th>
-                <th className="py-2.5 px-3 font-bold whitespace-nowrap">१. फोल्डर</th>
-                <th className="py-2.5 px-3 font-bold whitespace-nowrap">२. सबफोल्डर</th>
-                <th className="py-2.5 px-3 font-bold whitespace-nowrap">३. दफा ID</th>
-                <th className="py-2.5 px-3 font-bold min-w-[200px] whitespace-nowrap">४. दफा शीर्षक</th>
-                <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">५. पेज</th>
-                <th className="py-2.5 px-3 font-bold whitespace-nowrap">६. अनुसूची ID</th>
-                <th className="py-2.5 px-3 font-bold min-w-[220px] whitespace-nowrap">७. अनुसूची शीर्षक</th>
-                <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">८. प्रिन्ट पेज</th>
-                <th className="py-2.5 px-3 font-bold min-w-[160px] whitespace-nowrap">९. कागजात</th>
-                <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">१०. कार्यहरू</th>
-              </tr>
+              {isAdminOrOwner ? (
+                <tr className="bg-slate-100/80 text-slate-700 border-b border-slate-200 whitespace-nowrap">
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">क्र.सं.</th>
+                  <th className="py-2.5 px-3 font-bold whitespace-nowrap">१. फोल्डर</th>
+                  <th className="py-2.5 px-3 font-bold whitespace-nowrap">२. सबफोल्डर</th>
+                  <th className="py-2.5 px-3 font-bold whitespace-nowrap">३. दफा ID</th>
+                  <th className="py-2.5 px-3 font-bold min-w-[200px] whitespace-nowrap">४. दफा शीर्षक</th>
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">५. पेज</th>
+                  <th className="py-2.5 px-3 font-bold whitespace-nowrap">६. अनुसूची ID</th>
+                  <th className="py-2.5 px-3 font-bold min-w-[220px] whitespace-nowrap">७. अनुसूची शीर्षक</th>
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">८. प्रिन्ट पेज</th>
+                  <th className="py-2.5 px-3 font-bold min-w-[160px] whitespace-nowrap">९. कागजात</th>
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">१०. कार्यहरू</th>
+                </tr>
+              ) : (
+                <tr className="bg-slate-100/80 text-slate-700 border-b border-slate-200 whitespace-nowrap">
+                  <th className="py-2.5 px-3 font-bold whitespace-nowrap">दफा / अनुसूची</th>
+                  <th className="py-2.5 px-3 font-bold min-w-[180px] whitespace-nowrap">शीर्षक</th>
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">पृष्ठ</th>
+                  <th className="py-2.5 px-3 font-bold min-w-[140px] whitespace-nowrap">कागजात</th>
+                  <th className="py-2.5 px-3 font-bold text-center whitespace-nowrap">कार्य</th>
+                </tr>
+              )}
             </thead>
             <tbody className="divide-y divide-slate-100 font-sans">
               {filteredRows.length === 0 ? (
                 <tr>
-                  <td colSpan={11} className="py-12 text-center text-slate-400">
+                  <td colSpan={isAdminOrOwner ? 11 : 5} className="py-12 text-center text-slate-400">
                     कुनै रेकर्ड फेला परेन। खोज शब्द वा फिल्टर परिवर्तन गर्नुहोस्।
                   </td>
                 </tr>
+              ) : !isAdminOrOwner ? (
+                displayedRows.map((row, idx) => {
+                  const isAnusuchi = isAnusuchiRow(row) || (!getDisplaySectionId(row) && !!row.anusuchi_id);
+                  const displaySecId = getDisplaySectionId(row);
+                  const displayAid = formatAnusuchiIdOnly(row.anusuchi_id);
+                  const displayTitle = isAnusuchi
+                    ? formatAnusuchiTitleClean(row.anusuchi_title) || getDisplaySectionTitle(row)
+                    : getDisplaySectionTitle(row) || formatAnusuchiTitleClean(row.anusuchi_title);
+                  const displayPage = isAnusuchi
+                    ? row.anusuchi_print_page || getDisplaySectionPage(row)
+                    : getDisplaySectionPage(row) || row.anusuchi_print_page;
+                  const targetHighlight = isAnusuchi
+                    ? [displayAid, row.anusuchi_title].filter(Boolean).join(' ')
+                    : [displaySecId, displayTitle].filter(Boolean).join(' ');
+                  const trimmedSearch = submittedSearchTerm.trim();
+                  const rowDafa = rowDafaMap.get(row);
+                  const dafaRec = trimmedSearch ? rowDafa : undefined;
+                  const sumText = dafaRec ? buildRowSummarySearchText(dafaRec) : '';
+                  const matchedInSum = Boolean(trimmedSearch && sumText && hasSummaryMatch(trimmedSearch, sumText));
+                  const sumSnippet = matchedInSum
+                    ? extractMatchedSummarySnippet(
+                        getMatchedSummaryDisplayText(dafaRec, trimmedSearch, 150) || sumText,
+                        trimmedSearch,
+                        150
+                      )
+                    : '';
+                  const rawNum = displayPage ? devaToNum(displayPage) : 0;
+                  const physNum = rawNum ? toPhysicalPdfPage(row.pdf_path, rawNum) : 0;
+                  const serialNo = (pageSize === 0 ? 0 : (safePage - 1) * pageSize) + idx + 1;
+
+                  return (
+                    <tr
+                      key={`u-${row.folder_id}-${row.pdf_name}-${row.section_id}-${row.anusuchi_id}-${serialNo}`}
+                      onClick={() => onOpenModal(row, folderRows)}
+                      className={`${styles.tableHover} cursor-pointer transition-colors ${isAnusuchi ? 'bg-purple-50/20' : ''}`}
+                    >
+                      <td className="py-2.5 px-3 whitespace-nowrap align-top">
+                        {isAnusuchi ? (
+                          <span className="inline-block px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 font-bold text-[11px]">
+                            {displayAid || 'अनुसूची'}
+                          </span>
+                        ) : (
+                          <span className={`font-bold text-xs ${styles.titleText}`}>
+                            {displaySecId || '-'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-normal break-words font-semibold text-slate-900 text-xs leading-relaxed">
+                        <span>{displayTitle || '-'}</span>
+                        {displaySecId && displayAid && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 text-[10px] font-bold">
+                            {displayAid}
+                          </span>
+                        )}
+                        {sumSnippet && (
+                          <div className="mt-1 rounded bg-emerald-50/80 border border-emerald-200/80 px-2 py-1 text-[11px] font-normal text-slate-700 leading-snug">
+                            <span className="font-bold text-emerald-800 mr-1">सारांश:</span>
+                            {splitTextForHighlight(sumSnippet, trimmedSearch).map((part, pIdx) =>
+                              part.match ? (
+                                <mark key={pIdx} className="bg-amber-200/90 text-slate-950 rounded px-0.5 font-semibold">
+                                  {part.text}
+                                </mark>
+                              ) : (
+                                <React.Fragment key={pIdx}>{part.text}</React.Fragment>
+                              )
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-center whitespace-nowrap align-top" onClick={e => e.stopPropagation()}>
+                        {displayPage ? (
+                          <button
+                            type="button"
+                            onClick={() => onOpenPdf(row.pdf_path, displayPage, targetHighlight)}
+                            className="px-2 py-0.5 rounded bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 font-bold text-[11px] cursor-pointer"
+                            title="मूल PDF पृष्ठ खोल्नुहोस्"
+                          >
+                            {displayPage}
+                            {physNum && physNum !== rawNum && (
+                              <span className="block text-[9px] text-amber-700 font-normal">
+                                (PDF {toDevaNum(physNum)})
+                              </span>
+                            )}
+                          </button>
+                        ) : (
+                          <span className="text-slate-300">-</span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-600 text-[11px] max-w-[180px] truncate align-top" title={row.pdf_name}>
+                        {row.pdf_name.replace(/\.pdf$/i, '')}
+                      </td>
+                      <td className="py-2.5 px-3 text-center whitespace-nowrap align-top" onClick={e => e.stopPropagation()}>
+                        <div className="flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onOpenPdf(row.pdf_path, displayPage || '1', targetHighlight)}
+                            className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-slate-200 text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
+                            title="मूल PDF हेर्नुहोस्"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                          {onOpenMdSync && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenMdSync(row.pdf_name, displayPage || '1')}
+                              className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-indigo-100 text-indigo-600 transition-colors cursor-pointer"
+                              title="स्प्लिट (MD + PDF) खोल्नुहोस्"
+                            >
+                              <Columns className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenModal(row, folderRows)}
+                            className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-slate-200 text-slate-600 hover:text-indigo-600 transition-colors cursor-pointer"
+                            title="दफा सारांश हेर्नुहोस्"
+                          >
+                            <ArrowRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               ) : (
                 displayedRows.map((row, idx) => {
                   const isAnusuchi = isAnusuchiRow(row) || !!row.anusuchi_id;
@@ -1226,7 +1486,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                       onClick={() => onOpenModal(row, folderRows)}
                       className={`${styles.tableHover} cursor-pointer transition-colors ${
                         isAnusuchi ? 'bg-purple-50/20' : ''
-                      }`}
+                      } ${!fSpan?.isFirst && !pSpan?.isFirst ? 'cv-auto-row' : ''}`}
                     >
                       <td className="py-2.5 px-3 text-center text-slate-500 font-mono whitespace-nowrap">
                         {toDevaNum(serialNo)}
@@ -1422,32 +1682,39 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                       >
                         <div className="flex items-center justify-center gap-1">
                           <button
-                            onClick={() =>
-                              onOpenPdf(
-                                row.pdf_path,
-                                row.anusuchi_print_page || row.title_page || '1',
-                                [getDisplaySectionId(row), getDisplaySectionTitle(row)].filter(Boolean).join(' ') ||
-                                  [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ')
-                              )
-                            }
-                            className="p-1 rounded hover:bg-slate-200 text-slate-600 hover:text-indigo-700 transition-colors"
+                            type="button"
+                            onClick={() => {
+                              const isAnu = isAnusuchiRow(row);
+                              const targetPage =
+                                (isAnu
+                                  ? row.anusuchi_print_page || row.title_page
+                                  : row.title_page || row.anusuchi_print_page) || '1';
+                              const targetHighlight = isAnu
+                                ? [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ')
+                                : [getDisplaySectionId(row), getDisplaySectionTitle(row)].filter(Boolean).join(' ') ||
+                                  [formatAnusuchiIdOnly(row.anusuchi_id), row.anusuchi_title].filter(Boolean).join(' ');
+                              onOpenPdf(row.pdf_path, targetPage, targetHighlight);
+                            }}
+                            className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-slate-200 text-slate-600 hover:text-indigo-700 transition-colors cursor-pointer"
                             title="यस पेजको PDF हेर्नुहोस्"
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
                           {onOpenMdSync && (
                             <button
+                              type="button"
                               onClick={() => onOpenMdSync(row.pdf_name, row.anusuchi_print_page || row.title_page || '1')}
-                              className="p-1 rounded hover:bg-indigo-100 text-indigo-600 transition-colors"
+                              className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-indigo-100 text-indigo-600 transition-colors cursor-pointer"
                               title="MD + PDF सिंक हेर्नुहोस्"
                             >
                               <Columns className="w-3.5 h-3.5" />
                             </button>
                           )}
                           <button
+                            type="button"
                             onClick={() => onOpenModal(row, folderRows)}
-                            className="p-1 rounded hover:bg-slate-200 text-slate-600 hover:text-indigo-600 transition-colors"
-                            title="१० स्तम्भ विवरण खोल्नुहोस्"
+                            className="p-1.5 min-w-[28px] min-h-[28px] inline-flex items-center justify-center rounded-md hover:bg-slate-200 text-slate-600 hover:text-indigo-600 transition-colors cursor-pointer"
+                            title="दफा सारांश हेर्नुहोस्"
                           >
                             <ArrowRight className="w-3.5 h-3.5" />
                           </button>

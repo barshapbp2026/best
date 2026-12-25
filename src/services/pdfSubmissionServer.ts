@@ -5,6 +5,7 @@ import { fileURLToPath } from 'url';
 import { PDFDocument } from 'pdf-lib';
 import { validateNepaliSubmissionFilename } from '../utils/pdfUploadValidation.js';
 import { resetLocalPdfIndex } from './pdfResolver.js';
+import { rebuildAndSavePdfVoiceIndex } from './pdfVoiceIndexServer.js';
 import { MASTER_SANGALO_CANDIDATE_PATHS } from '../data/sangaloCatalog.js';
 import {
   ALLOWED_OFFICIAL_LINK_HOSTS,
@@ -60,7 +61,10 @@ const STAGING_INDEX_FILE = path.resolve(STAGING_DIR, 'submissions_index.json');
 const GITHUB_SHA_SNAPSHOT_FILE = path.resolve(STAGING_DIR, 'github_sha_snapshot.json');
 const GITHUB_IGNORED_DIFFS_FILE = path.resolve(STAGING_DIR, 'github_ignored_diffs.json');
 const GITHUB_REPO_CONFIG_FILE = path.resolve(STAGING_DIR, 'github_repo_config.json');
-const PUBLIC_PDFS_DIR = path.resolve(PROJECT_ROOT, 'public/pdfs');
+const PUBLIC_PDFS_DIR = path.resolve(
+  /* turbopackIgnore: true */ PROJECT_ROOT,
+  ['public', 'pdfs'].join('/')
+);
 const APPROVED_MANIFEST_FILE = path.resolve(PUBLIC_PDFS_DIR, 'approved_uploads.json');
 const REMOVED_MANIFEST_FILE = path.resolve(PUBLIC_PDFS_DIR, 'removed_pdfs.json');
 const CUSTOM_ROWS_FILE = path.resolve(PUBLIC_PDFS_DIR, 'custom_legal_rows.json');
@@ -253,6 +257,68 @@ async function writeApprovedUploadsManifest(entries: ApprovedUploadDocumentEntry
   }
 }
 
+const DUAL_FOLDER_RESTORE_MIGRATION_KEY = 'migration_restore_bhumi_21st_f4_f11_v1';
+const DUAL_FOLDER_RESTORE_PATHS = new Set<string>([
+  'pdfs/४. नियमावली/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'.normalize('NFC'),
+  'pdfs/११. जोड्नु पर्ने कानुन/११.१. भुमि आयोग हाल/भूमि सम्बन्धी (एक्काइसौ संसोधन) नियमहरु २०२१, २०८३-०२-११.pdf.pdf'.normalize(
+    'NFC'
+  ),
+]);
+let dualFolderRestoreInMemoryDone = false;
+let dualFolderRestorePromise: Promise<void> | null = null;
+
+async function ensureRequiredDualFolderPdfsRestored(): Promise<void> {
+  if (dualFolderRestoreInMemoryDone || !isTursoConfigured()) return;
+  if (dualFolderRestorePromise) {
+    await dualFolderRestorePromise;
+    return;
+  }
+
+  dualFolderRestorePromise = (async () => {
+    try {
+      const marker = await getAppKvStateFromTurso<{ done?: boolean }>(
+        DUAL_FOLDER_RESTORE_MIGRATION_KEY
+      );
+      if (marker?.done) {
+        dualFolderRestoreInMemoryDone = true;
+        return;
+      }
+
+      const tursoItems = await getAppKvStateFromTurso<string[]>('removed_pdfs');
+      if (Array.isArray(tursoItems)) {
+        const cleaned = tursoItems
+          .map(x => String(x || '').trim())
+          .filter(p => p && !DUAL_FOLDER_RESTORE_PATHS.has(p.normalize('NFC')));
+        if (cleaned.length !== tursoItems.length) {
+          await setAppKvStateInTurso('removed_pdfs', Array.from(new Set(cleaned)));
+          try {
+            fs.mkdirSync(PUBLIC_PDFS_DIR, { recursive: true });
+            fs.writeFileSync(
+              REMOVED_MANIFEST_FILE,
+              JSON.stringify(Array.from(new Set(cleaned)), null, 2),
+              'utf8'
+            );
+          } catch {
+            // ignore read-only fs errors
+          }
+        }
+      }
+
+      await setAppKvStateInTurso(DUAL_FOLDER_RESTORE_MIGRATION_KEY, {
+        done: true,
+        restoredAt: new Date().toISOString(),
+      });
+      dualFolderRestoreInMemoryDone = true;
+    } catch {
+      // Allow retry on next call if Turso is temporarily unreachable
+    } finally {
+      dualFolderRestorePromise = null;
+    }
+  })();
+
+  await dualFolderRestorePromise;
+}
+
 function readRemovedPdfsListSync(): string[] {
   try {
     if (!fs.existsSync(REMOVED_MANIFEST_FILE)) return [];
@@ -265,6 +331,7 @@ function readRemovedPdfsListSync(): string[] {
 
 export async function readRemovedPdfsList(): Promise<string[]> {
   if (isTursoConfigured()) {
+    await ensureRequiredDualFolderPdfsRestored();
     const tursoItems = await getAppKvStateFromTurso<string[]>('removed_pdfs');
     if (Array.isArray(tursoItems)) {
       return tursoItems.map(x => String(x || '')).filter(Boolean);
@@ -408,7 +475,7 @@ export async function getActiveGitHubRepoConfig(): Promise<{ repo: string; branc
   const envRepo = (process.env.GITHUB_PDF_REPO || '').trim();
   const envBranch = (process.env.GITHUB_PDF_BRANCH || '').trim();
   return {
-    repo: savedRepo || envRepo || 'sushilpandeysp2026-git/Dafa',
+    repo: savedRepo || envRepo || 'sushilpandeysp2026-git/dafa',
     branch: savedBranch || envBranch || 'main',
   };
 }
@@ -427,7 +494,7 @@ export async function saveActiveGitHubRepoConfig(params: {
     .replace(/\.git$/i, '')
     .replace(/^\/+|\/+$/g, '');
   if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(cleanRepo)) {
-    throw new Error('कृपया मान्य GitHub रिपो नाम (जस्तै: sushilpandeysp2026-git/Dafa) लेख्नुहोस्।');
+    throw new Error('कृपया मान्य GitHub रिपो नाम (जस्तै: sushilpandeysp2026-git/dafa) लेख्नुहोस्।');
   }
   const cleanBranch = String(params.branch || 'main').trim() || 'main';
   const prev = await getActiveGitHubRepoConfig();
@@ -862,6 +929,12 @@ export async function reviewPdfSubmissionOnServer(params: {
     }).catch(() => null);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   if (existingIdx >= 0) {
     index[existingIdx] = {
       ...index[existingIdx],
@@ -1126,6 +1199,11 @@ export async function importOfficialPdfToRepo(params: {
   await writeRemovedPdfsList(removed);
 
   await markOfficialSourcesSeen([parsedUrl.toString()]).catch(() => null);
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
 
   return {
     approvedEntry,
@@ -1145,8 +1223,8 @@ function normalizeGitHubRelPath(rawPathInput: string): string {
     .replace(/^public\/pdfs\//, 'pdfs/')
     .replace(/^public\//, '')
     .replace(
-      /^pdfs\/१\.\s*संबिधान र मुलुकी संहिता\//,
-      'pdfs/१. नेपालको संबिधान र मुलुकी ऐन/'
+      /^pdfs\/१\.\s*(?:संबिधान र मुलुकी संहिता|नेपालको संबिधान र मुलुकी ऐन)\//,
+      'pdfs/१. नेपालको संबिधान र मुलुकी संहिता/'
     )
     .replace(/\s+\.pdf$/i, '.pdf')
     .replace(/\s+/g, ' ')
@@ -1176,8 +1254,8 @@ function inferFolderInfoFromGitHubPath(relPath: string): {
   const filename = parts[parts.length - 1] || 'document.pdf';
   const rawFolder = parts.length >= 2 && parts[0] === 'pdfs' ? parts[1] : '';
   const folderName =
-    rawFolder === '१. संबिधान र मुलुकी संहिता'
-      ? '१. नेपालको संबिधान र मुलुकी ऐन'
+    rawFolder === '१. संबिधान र मुलुकी संहिता' || rawFolder === '१. नेपालको संबिधान र मुलुकी ऐन'
+      ? '१. नेपालको संबिधान र मुलुकी संहिता'
       : rawFolder;
   const subfolderName =
     parts.length >= 4 && parts[0] === 'pdfs' ? parts.slice(2, -1).join('/') : '';
@@ -1642,6 +1720,12 @@ export async function syncGitHubPdfToPortal(params: {
     }).catch(() => null);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   return {
     approvedEntry,
     messageNe: `GitHub बाट “${filename}” सफलतापूर्वक पोर्टलमा जोडियो!`,
@@ -1815,6 +1899,12 @@ export async function modifyRepoPdf(params: {
     await writeRemovedPdfsList(removed);
   }
 
+  try {
+    rebuildAndSavePdfVoiceIndex([approvedEntry]);
+  } catch {
+    // non-fatal
+  }
+
   return {
     oldPath,
     approvedEntry,
@@ -1879,6 +1969,12 @@ export async function removeRepoPdf(params: {
       targetType: 'pdf_all',
       pdfPath: targetPath,
     }).catch(() => null);
+  }
+
+  try {
+    rebuildAndSavePdfVoiceIndex();
+  } catch {
+    // non-fatal
   }
 
   return {

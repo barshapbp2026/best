@@ -17,10 +17,10 @@ import {
   Search,
   Sparkles,
   AlertTriangle,
-  LogIn,
+  KeyRound,
   X,
 } from 'lucide-react';
-import { marked } from 'marked';
+import { renderSafeLegalMarkdown } from '../utils/safeHtml';
 import type { DocumentSummary, LegalRow, StoredDafaSummaryRecord } from '../types';
 import {
   buildCanonicalDafaLookupIndex,
@@ -49,6 +49,7 @@ import {
   scorePreparedLegalRowMatch,
 } from '../utils/legalSearch';
 import { safeFetchJson } from '../utils/safeFetchJson';
+import { extractPdfPageTextClient } from '../utils/clientPdfPageText';
 import { getFirebaseAuthHeaders, useUserGeminiKeySession } from '../utils/userGeminiKeySession';
 import { PdfCanvasViewer, type PdfHighlightMatchInfo } from './PdfCanvasViewer';
 import { HighlightedPdfSummaryBar } from './HighlightedPdfSummaryBar';
@@ -57,6 +58,7 @@ import { FontSizeControls } from './FontSizeControls';
 import { FontSizeScope } from '../context/FontSizeContext';
 
 interface CompareViewProps {
+  isAdminOrOwner?: boolean;
   documents: DocumentSummary[];
   allRows: LegalRow[];
   cachedDafaMap: Map<string, StoredDafaSummaryRecord>;
@@ -151,14 +153,11 @@ function getRowNumericCode(row: LegalRow): string {
 }
 
 function renderSafeMarkdownHtml(markdownText: string): string {
-  const escaped = String(markdownText || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
-  return marked.parse(escaped, { async: false, breaks: true, gfm: true }) as string;
+  return renderSafeLegalMarkdown(markdownText, { openLinksInNewTab: true });
 }
 
 export const CompareView: React.FC<CompareViewProps> = ({
+  isAdminOrOwner = false,
   documents,
   allRows,
   cachedDafaMap,
@@ -181,20 +180,20 @@ export const CompareView: React.FC<CompareViewProps> = ({
   );
 
   const {
-    isSignedIn,
+    hasPersonalKey,
     userApiKey,
     verifiedMeta,
-    signInWithGoogle,
+    openKeySetupModal,
   } = useUserGeminiKeySession();
+  const canUseGeminiAi = Boolean(isAdminOrOwner || hasPersonalKey);
 
-  const rowDafaMap = useMemo(() => {
-    const map = new Map<LegalRow, StoredDafaSummaryRecord>();
-    for (const row of allRows) {
-      const rec = findBestDafaRecordForRow(row, cachedDafaMap, canonicalDafaLookup);
-      if (rec) map.set(row, rec);
-    }
-    return map;
-  }, [allRows, cachedDafaMap, canonicalDafaLookup]);
+  const rowDafaMap = useMemo(
+    () => ({
+      get: (row: LegalRow): StoredDafaSummaryRecord | undefined =>
+        findBestDafaRecordForRow(row, cachedDafaMap, canonicalDafaLookup),
+    }),
+    [cachedDafaMap, canonicalDafaLookup]
+  );
 
   const getCleanDafaRecord = (row: LegalRow | null): StoredDafaSummaryRecord | undefined => {
     if (!row) return undefined;
@@ -326,29 +325,27 @@ export const CompareView: React.FC<CompareViewProps> = ({
     return toPhysicalPdfPage(activeRightDocPath, devaToNum(rawPage) || 1);
   }, [rightRow, activeRightDocPath]);
 
-  // Fetch clean PDF page text for Left Pane
+  // Fetch clean PDF page text for Left Pane (client-side pdfjs-dist; avoids missing /api/pdf-page-text)
   useEffect(() => {
     if (!leftDocPath || !leftRow) return;
     let cancelled = false;
     setLeftPageState(prev => ({ ...prev, loading: true, error: '' }));
-    safeFetchJson(
-      `/api/pdf-page-text?path=${encodeURIComponent(leftDocPath)}&page=${leftPhysicalPage}&span=1`
-    )
-      .then(({ ok, data }) => {
+    extractPdfPageTextClient(leftDocPath, leftPhysicalPage, 1)
+      .then(result => {
         if (cancelled) return;
-        if (!ok || !data?.success) {
+        if (!result) {
           setLeftPageState({
             loading: false,
             text: '',
             corruptedCmap: false,
-            error: data?.error || 'पृष्ठ पाठ लोड गर्न सकिएन।',
+            error: 'पृष्ठ पाठ लोड गर्न सकिएन।',
           });
           return;
         }
         setLeftPageState({
           loading: false,
-          text: String(data.text || ''),
-          corruptedCmap: Boolean(data.corruptedCmap),
+          text: String(result.text || ''),
+          corruptedCmap: Boolean(result.corruptedCmap),
           error: '',
         });
       })
@@ -367,29 +364,27 @@ export const CompareView: React.FC<CompareViewProps> = ({
     };
   }, [leftDocPath, leftPhysicalPage, leftRow?.order_index]);
 
-  // Fetch clean PDF page text for Right Pane
+  // Fetch clean PDF page text for Right Pane (client-side pdfjs-dist; avoids missing /api/pdf-page-text)
   useEffect(() => {
     if (!activeRightDocPath || !rightRow) return;
     let cancelled = false;
     setRightPageState(prev => ({ ...prev, loading: true, error: '' }));
-    safeFetchJson(
-      `/api/pdf-page-text?path=${encodeURIComponent(activeRightDocPath)}&page=${rightPhysicalPage}&span=1`
-    )
-      .then(({ ok, data }) => {
+    extractPdfPageTextClient(activeRightDocPath, rightPhysicalPage, 1)
+      .then(result => {
         if (cancelled) return;
-        if (!ok || !data?.success) {
+        if (!result) {
           setRightPageState({
             loading: false,
             text: '',
             corruptedCmap: false,
-            error: data?.error || 'पृष्ठ पाठ लोड गर्न सकिएन।',
+            error: 'पृष्ठ पाठ लोड गर्न सकिएन।',
           });
           return;
         }
         setRightPageState({
           loading: false,
-          text: String(data.text || ''),
-          corruptedCmap: Boolean(data.corruptedCmap),
+          text: String(result.text || ''),
+          corruptedCmap: Boolean(result.corruptedCmap),
           error: '',
         });
       })
@@ -567,8 +562,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
 
   const handleRunAiComparison = async () => {
     if (!leftRow || !rightRow || aiAnalysisLoading) return;
-    if (!isSignedIn) {
-      setAiAnalysisError('AI तुलनात्मक विश्लेषण चलाउन कृपया पहिले Google बाट Sign-In गर्नुहोस्।');
+    if (!canUseGeminiAi) {
+      setAiAnalysisError('AI तुलनात्मक विश्लेषण चलाउन कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।');
+      openKeySetupModal();
       return;
     }
 
@@ -1403,7 +1399,7 @@ ${rightPageState.text ? `मूल पृष्ठ अंश:\n${rightPageState.
               </button>
             </div>
           </div>
-          <div className="h-[520px] bg-slate-100">
+          <div className="h-[520px] sm:h-[680px] bg-slate-100">
             {pdfPreviewSide === 'left' && leftRow ? (
               <PdfCanvasViewer
                 pdfPath={leftDocPath}
@@ -1413,6 +1409,7 @@ ${rightPageState.text ? `मूल पृष्ठ अंश:\n${rightPageState.
                   [getDisplaySectionId(leftRow), getDisplaySectionTitle(leftRow)].filter(Boolean).join(' ') ||
                   [leftRow.anusuchi_id, leftRow.anusuchi_title].filter(Boolean).join(' ')
                 }
+                isAdminOrOwner={isAdminOrOwner}
                 onHighlightMatch={setCompareHighlightMatch}
               />
             ) : rightRow ? (
@@ -1424,6 +1421,7 @@ ${rightPageState.text ? `मूल पृष्ठ अंश:\n${rightPageState.
                   [getDisplaySectionId(rightRow), getDisplaySectionTitle(rightRow)].filter(Boolean).join(' ') ||
                   [rightRow.anusuchi_id, rightRow.anusuchi_title].filter(Boolean).join(' ')
                 }
+                isAdminOrOwner={isAdminOrOwner}
                 onHighlightMatch={setCompareHighlightMatch}
               />
             ) : null}
@@ -1521,25 +1519,25 @@ ${rightPageState.text ? `मूल पृष्ठ अंश:\n${rightPageState.
       )}
 
       {/* Optional AI Legal Comparison Output */}
-      {(aiAnalysisError || aiAnalysisText || (!isSignedIn && leftRow && rightRow)) && (
+      {(aiAnalysisError || aiAnalysisText || (!canUseGeminiAi && leftRow && rightRow)) && (
         <div className="bg-white rounded-xl border border-indigo-200 shadow-2xs p-4 sm:p-5 space-y-2.5">
           <div className="flex items-center gap-2 text-indigo-950">
             <Sparkles className="w-4 h-4 text-indigo-600" />
             <h3 className="text-sm font-extrabold">AI तुलनात्मक कानुनी विश्लेषण</h3>
           </div>
-          {!isSignedIn && (
+          {!canUseGeminiAi && (
             <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="inline-flex items-center gap-1.5 text-slate-700">
-                <LogIn className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                <span>तुलनात्मक AI विश्लेषणका लागि Google बाट Sign-In गर्नुहोस्।</span>
+                <KeyRound className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span>AI तुलनात्मक विश्लेषणका लागि कृपया आफ्नो व्यक्तिगत Gemini API Key राख्नुहोस्।</span>
               </span>
               <button
                 type="button"
-                onClick={() => void signInWithGoogle()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs cursor-pointer"
+                onClick={openKeySetupModal}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-bold text-xs cursor-pointer"
               >
-                <LogIn className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Google Sign-In</span>
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>Gemini Key राख्नुहोस्</span>
               </button>
             </div>
           )}

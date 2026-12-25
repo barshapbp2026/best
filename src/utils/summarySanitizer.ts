@@ -221,6 +221,86 @@ export function sanitizeObligationsList(items: string[] | undefined | null): str
   return cleaned;
 }
 
+const NUMERIC_TRIGGER_RX = /[०-९0-9]|निःशुल्क|निशुल्क/;
+const PENALTY_FACT_RX =
+  /(?:कैद|जरिवाना|दण्ड|सजाय|बिगो|थुना|जेल|निलम्बन|रुपैयाँ\s*सम्म\s*जरिवाना)/;
+const DEADLINE_FACT_RX =
+  /(?:[०-९0-9]+\s*(?:दिन|महिना|वर्ष|हप्ता)\s*(?:भित्र|सम्म|अघि|अगावै|पश्चात्|पछी|अवधि|म्याद|हदम्याद)|हदम्याद|म्याद\s*[:\-–])/;
+const FEE_FACT_RX =
+  /(?:निःशुल्क|निशुल्क|(?:[०-९0-9,]+\s*(?:रुपैयाँ|रू\.?|रु\.?|प्रतिशत|%)|दस्तुर|शुल्क|राजस्व|कर|धरौटी).*(?:[०-९0-9]|निःशुल्क))/;
+const AREA_FACT_RX =
+  /[०-९0-9.]+\s*(?:बिघा|रोपनी|कठ्ठा|कट्टा|धुर|आना|दाम|वर्ग\s*मिटर|हेक्टर|हदबन्दी)/;
+
+function clipObligationClause(clause: string, maxLen = 110): string {
+  const c = clause.replace(/\s+/g, ' ').replace(/[।,;\s]+$/, '').trim();
+  if (c.length <= maxLen) return `${c}।`;
+  const cut = c.slice(0, maxLen);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp > 40 ? cut.slice(0, sp) : cut).replace(/[।,;\s]+$/, '')}।`;
+}
+
+/**
+ * Extracts crisp numerical obligation tags (सजाय, म्याद, शुल्क, सीमा) from an updafa/dafa text
+ * so quantitative questions ("कति दिन", "कति जरिवाना", "कति सजाय") find exact 1-sentence answers.
+ */
+export function extractUpdafaNumericalObligations(text: string | undefined | null): string[] {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length < 8 || !NUMERIC_TRIGGER_RX.test(clean)) return [];
+
+  const clauses = clean
+    .split(/(?<=[।.?!])\s+|\n+/)
+    .map(c => c.trim())
+    .filter(c => c.length >= 6 && NUMERIC_TRIGGER_RX.test(c));
+
+  if (clauses.length === 0) return [];
+
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  const pushTag = (prefix: string, body: string) => {
+    const tagged = `${prefix}: ${clipObligationClause(body)}`;
+    const norm = tagged.replace(/[।.\s:]+/g, '');
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    tags.push(tagged);
+  };
+
+  for (const cl of clauses) {
+    if (PENALTY_FACT_RX.test(cl) && /[०-९0-9]+/.test(cl)) {
+      pushTag('सजाय', cl);
+    }
+    if (DEADLINE_FACT_RX.test(cl)) {
+      pushTag('म्याद', cl);
+    }
+    if (FEE_FACT_RX.test(cl) && !PENALTY_FACT_RX.test(cl)) {
+      pushTag('शुल्क', cl);
+    }
+    if (AREA_FACT_RX.test(cl)) {
+      pushTag('सीमा', cl);
+    }
+    if (tags.length >= 4) break;
+  }
+  return tags;
+}
+
+function mergeUniqueObligations(base: string[], extras: string[], maxItems = 8): string[] {
+  if (extras.length === 0) return base;
+  const out = [...base];
+  const seen = new Set(base.map(x => x.replace(/[।.\s:]+/g, '')));
+  for (const ex of extras) {
+    const norm = ex.replace(/[।.\s:]+/g, '');
+    if (!norm || seen.has(norm)) continue;
+    // Avoid duplicating a sentence already verbatim in base obligations
+    const bodyOnly = ex.replace(/^(?:सजाय|म्याद|शुल्क|सीमा)\s*:\s*/, '').replace(/[।.\s]+/g, '');
+    if (bodyOnly.length >= 12 && out.some(b => b.replace(/[।.\s]+/g, '').includes(bodyOnly.slice(0, 28)))) {
+      continue;
+    }
+    seen.add(norm);
+    out.push(ex);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
 const ALLOWED_LEGAL_LATIN = new Set([
   'pdf', 'uav', 'gps', 'gis', 'orthophoto', 'dem', 'dtm', 'gcp', 'rtk', 'dgps',
   'dna', 'fir', 'sms', 'otp', 'vat', 'pan', 'it', 'ai', 'url', 'id', 'uid',
@@ -247,14 +327,14 @@ export function hasDisallowedEnglishLeak(text: string): boolean {
   }
   // 4+ consecutive Latin words of 3+ letters indicates an untranslated English sentence leak
   if (/\b[A-Za-z]{3,}(?:\s+[A-Za-z]{2,}){3,}\b/.test(text)) {
-    const matches = text.match(/\b[A-Za-z]{3,}(?:\s+[A-Za-z]{2,}){3,}\b/g) || [];
+    const matches: string[] = text.match(/\b[A-Za-z]{3,}(?:\s+[A-Za-z]{2,}){3,}\b/g) || [];
     const hasNonAcronymSentence = matches.some(phrase =>
       phrase.split(/\s+/).some(w => !ALLOWED_LEGAL_LATIN.has(w.toLowerCase()))
     );
     if (hasNonAcronymSentence) return true;
   }
 
-  const words = text.match(/[A-Za-z]{2,}/g) || [];
+  const words: string[] = text.match(/[A-Za-z]{2,}/g) || [];
   if (words.length === 0) return false;
   const disallowed = words.filter(w => !ALLOWED_LEGAL_LATIN.has(w.toLowerCase()));
   if (disallowed.length === 0) return false;
@@ -289,7 +369,7 @@ export function hasCorruptedCmapArtifacts(text: string | undefined | null): bool
   if (!s) return false;
   if (/[\uE000-\uF8FF]/.test(s)) return true;
   const matches = s.match(
-    /र््|मम[मत]|िो\b|िुने|ाः|ठदनु|संविता|प्रारत्तम्|प्रारजम्भ|व्यिस्था|साियज|र्ुद्ध|अन्तर्यत|सन्िुलन|पीमडत|बमोत्तजम|सम्बत्तन्धत|आियक|लामग|िािािरण|िमतपूमत|िराई/g
+    /र््|(?<!र्)मम[मत](?!ा)|िो\b|िुने|ाः|ठदनु|संविता|प्रारत्तम्|प्रारजम्भ|व्यिस्था|साियज|र्ुद्ध|अन्तर्यत|सन्िुलन|पीमडत|बमोत्तजम|सम्बत्तन्धत|आियक|लामग|िािािरण|िमतपूमत|िराई/g
   );
   return (matches?.length || 0) >= 2;
 }
@@ -302,7 +382,7 @@ export function hasCorruptedPdfCmap(sampleText: string): boolean {
   if (!sampleText) return false;
   if ((sampleText.match(/[\uE000-\uF8FF]/g) || []).length >= 6) return true;
   const matches = sampleText.match(
-    /र््|मम[मत]|िो\b|िुने|ाः|ठदनु|संविता|प्रारत्तम्|प्रारजम्भ|व्यिस्था|साियज|र्ुद्ध|अन्तर्यत|सन्िुलन|पीमडत|बमोत्तजम|सम्बत्तन्धत|आियक|लामग|िािािरण|िमतपूमत|िराई|सिस्या|दमित|मनर्देशशका|समिमत|गने\b|िएको\b/g
+    /र््|(?<!र्)मम[मत](?!ा)|िो\b|िुने|ाः|ठदनु|संविता|प्रारत्तम्|प्रारजम्भ|व्यिस्था|साियज|र्ुद्ध|अन्तर्यत|सन्िुलन|पीमडत|बमोत्तजम|सम्बत्तन्धत|आियक|लामग|िािािरण|िमतपूमत|िराई|सिस्या|दमित|मनर्देशशका|समिमत|गने\b|िएको\b/g
   );
   return (matches?.length || 0) >= 4;
 }
@@ -405,8 +485,13 @@ export function sanitizeUpdafaItemsList(
     const summaryNepali = sanitizeNepaliSummaryText(
       String(raw.summaryNepali || raw.summary_ne || raw.summary || raw.text || '')
     );
-    const obligations = sanitizeObligationsList(
+    const baseObligations = sanitizeObligationsList(
       raw.obligations || raw.keyObligations || raw.key_obligations
+    );
+    const obligations = mergeUniqueObligations(
+      baseObligations,
+      extractUpdafaNumericalObligations(summaryNepali),
+      5
     );
     if (!summaryNepali || summaryNepali.length < 6) continue;
     const norm = `${label}||${summaryNepali}`.replace(/[।.\s()"'“”]+/g, '');
@@ -489,10 +574,15 @@ export function sanitizeDafaSummaryItem<T extends DafaSummaryItem>(item: T): T {
   ) {
     cleanSummaryNepali = sanitizedUpdafaSummary;
   }
+  const baseKeyObligations = sanitizeObligationsList(item.keyObligations);
+  const numericKeyExtras = extractUpdafaNumericalObligations(
+    [cleanSummaryNepali, ...(sanitizedUpdafaItems || []).slice(0, 4).map(u => u.summaryNepali)].filter(Boolean).join('\n')
+  );
+  const mergedKeyObligations = mergeUniqueObligations(baseKeyObligations, numericKeyExtras, 8);
   const out = {
     ...item,
     summaryNepali: cleanSummaryNepali,
-    keyObligations: sanitizeObligationsList(item.keyObligations),
+    keyObligations: mergedKeyObligations,
     ...(sanitizedUpdafaSummary !== undefined ? { updafaSummary: sanitizedUpdafaSummary } : {}),
     ...(sanitizedUpdafaItems !== undefined ? { updafaItems: sanitizedUpdafaItems } : {}),
   };
@@ -502,12 +592,18 @@ export function sanitizeDafaSummaryItem<T extends DafaSummaryItem>(item: T): T {
   return out;
 }
 
+const SANITIZE_PDF_ITEM_CACHE = new WeakMap<object, PdfSummaryResult>();
+
 export function sanitizePdfSummaryResult(
   result: PdfSummaryResult,
   language: string
 ): PdfSummaryResult {
   if (language === 'en') return result;
-  return {
+  if (result && typeof result === 'object') {
+    const hit = SANITIZE_PDF_ITEM_CACHE.get(result as object);
+    if (hit) return hit;
+  }
+  const out: PdfSummaryResult = {
     ...result,
     documentTitle: sanitizeNepaliSummaryText(result.documentTitle) || result.documentTitle,
     overview: sanitizeNepaliSummaryText(result.overview) || result.overview,
@@ -530,6 +626,10 @@ export function sanitizePdfSummaryResult(
       ? sanitizeNepaliSummaryText(result.customAnswer) || result.customAnswer
       : '',
   };
+  if (result && typeof result === 'object') {
+    SANITIZE_PDF_ITEM_CACHE.set(result as object, out);
+  }
+  return out;
 }
 
 export function mergePdfSummariesWithRepairs(
@@ -538,19 +638,15 @@ export function mergePdfSummariesWithRepairs(
 ): StoredPdfSummaryRecord[] {
   const map = new Map<string, StoredPdfSummaryRecord>();
   for (const rec of firestorePdfs) {
-    const cleaned = {
-      ...rec,
-      ...sanitizePdfSummaryResult(rec, rec.language || 'ne'),
-    };
-    map.set(rec.docId, cleaned);
+    const lang = rec.language || 'ne';
+    const sanitized = sanitizePdfSummaryResult(rec, lang);
+    map.set(rec.docId, sanitized === rec ? rec : { ...rec, ...sanitized });
   }
   for (const rep of repairedPdfs) {
     const existing = map.get(rep.docId);
     if (!existing || isDirtyOrIncompletePdfRecord(existing)) {
-      map.set(rep.docId, {
-        ...rep,
-        ...sanitizePdfSummaryResult(rep, rep.language || 'ne'),
-      });
+      const sanitized = sanitizePdfSummaryResult(rep, rep.language || 'ne');
+      map.set(rep.docId, sanitized === rep ? rep : { ...rep, ...sanitized });
     }
   }
   return Array.from(map.values());
@@ -563,10 +659,7 @@ export function mergeDafaSummariesWithRepairs(
   const map = new Map<string, StoredDafaSummaryRecord>();
   for (const rec of firestoreDafas) {
     const cleaned = sanitizeDafaSummaryItem(rec);
-    map.set(rec.docId, {
-      ...rec,
-      ...cleaned,
-    });
+    map.set(rec.docId, cleaned);
   }
   for (const rep of repairedDafas) {
     const existing = map.get(rep.docId);

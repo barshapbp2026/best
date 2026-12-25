@@ -15,6 +15,7 @@ import {
   isDirtyOrIncompleteDafaRecord,
   isDirtyOrIncompletePdfRecord,
 } from './summarySanitizer.js';
+import { selectPinpointUpdafasForQuestion } from './cleanSpokenNepali.js';
 
 const DEVA_DIGITS = ['०', '१', '२', '३', '४', '५', '६', '७', '८', '९'];
 
@@ -23,6 +24,184 @@ export function toAsciiDigits(text: string): string {
     const idx = DEVA_DIGITS.indexOf(ch);
     return idx >= 0 ? String(idx) : ch;
   });
+}
+
+const NEPALI_WORD_NUMBER_MAP: Record<string, string> = {
+  // Ordinals -> Digits
+  पहिलो: '1',
+  प्रथम: '1',
+  दोस्रो: '2',
+  दोश्रो: '2',
+  द्वितीय: '2',
+  तेस्रो: '3',
+  तेश्रो: '3',
+  तृतीय: '3',
+  चौथो: '4',
+  पाँचौ: '5',
+  पाँचौँ: '5',
+  पाचौँ: '5',
+  छैठौ: '6',
+  छैठौँ: '6',
+  छैटौ: '6',
+  छैटौँ: '6',
+
+  // Cardinals 1 to 50 (+ common Nepali / Speech-to-Text spelling variants)
+  एक: '1',
+  दुई: '2',
+  दुइ: '2',
+  तीन: '3',
+  तिन: '3',
+  चार: '4',
+  पाँच: '5',
+  पाच: '5',
+  पांच: '5',
+  सात: '7',
+  आठ: '8',
+  नौ: '9',
+  दस: '10',
+  दश: '10',
+  एघार: '11',
+  बाह्र: '12',
+  बार: '12',
+  तेह्र: '13',
+  तेर: '13',
+  चौध: '14',
+  पन्ध्र: '15',
+  पन्द्र: '15',
+  सोह्र: '16',
+  सोर: '16',
+  सत्र: '17',
+  अठार: '18',
+  उन्नाइस: '19',
+  उन्नाईस: '19',
+  उन्नीस: '19',
+  बीस: '20',
+  बिस: '20',
+  एक्काइस: '21',
+  एक्काईस: '21',
+  एकाइस: '21',
+  एकाईस: '21',
+  बाइस: '22',
+  बाईस: '22',
+  तेइस: '23',
+  तेईस: '23',
+  तेहिस: '23',
+  चौबिस: '24',
+  चौबीस: '24',
+  पच्चिस: '25',
+  पच्चीस: '25',
+  पचिस: '25',
+  पचीस: '25',
+  छब्बिस: '26',
+  छब्बीस: '26',
+  सत्ताइस: '27',
+  सत्ताईस: '27',
+  सताइस: '27',
+  अठ्ठाइस: '28',
+  अठ्ठाईस: '28',
+  अठाइस: '28',
+  अठाईस: '28',
+  उनन्तिस: '29',
+  उनन्तीस: '29',
+  उनान्तिस: '29',
+  उनान्तीस: '29',
+  तीस: '30',
+  तिस: '30',
+  एकतीस: '31',
+  एकतिस: '31',
+  एक्तीस: '31',
+  एक्तिस: '31',
+  बत्तीस: '32',
+  बत्तिस: '32',
+  तेत्तीस: '33',
+  तेत्तिस: '33',
+  चौतीस: '34',
+  चौतिस: '34',
+  चौँतीस: '34',
+  चौँतिस: '34',
+  पैंतीस: '35',
+  पैंतिस: '35',
+  पैँतीस: '35',
+  पैँतिस: '35',
+  पैनतीस: '35',
+  छत्तीस: '36',
+  छत्तिस: '36',
+  सैंतीस: '37',
+  सैंतिस: '37',
+  सैँतीस: '37',
+  सैँतिस: '37',
+  अठतीस: '38',
+  अठतिस: '38',
+  अड्तीस: '38',
+  अडतीस: '38',
+  उनन्चालीस: '39',
+  उनन्चालिस: '39',
+  उनान्चालीस: '39',
+  उनान्चालिस: '39',
+  चालीस: '40',
+  चालिस: '40',
+  एकचालीस: '41',
+  एकचालिस: '41',
+  एक्चालीस: '41',
+  एक्चालिस: '41',
+  बयालीस: '42',
+  बयालिस: '42',
+  त्रिचालीस: '43',
+  त्रिचालिस: '43',
+  त्रियालीस: '43',
+  त्रियालिस: '43',
+  तेतालीस: '43',
+  चवालीस: '44',
+  चवालिस: '44',
+  चौवालीस: '44',
+  चौवालिस: '44',
+  पैंतालीस: '45',
+  पैंतालिस: '45',
+  पैँतालीस: '45',
+  पैँतालिस: '45',
+  छयालीस: '46',
+  छयालिस: '46',
+  सच्चालीस: '47',
+  सच्चालिस: '47',
+  सतचालीस: '47',
+  सतचालिस: '47',
+  अठचालीस: '48',
+  अठचालिस: '48',
+  अडचालीस: '48',
+  अडचालिस: '48',
+  उनन्चास: '49',
+  उनान्चास: '49',
+  पचास: '50',
+};
+
+const NEPALI_NUMBER_WORDS_PATTERN = Object.keys(NEPALI_WORD_NUMBER_MAP)
+  .sort((a, b) => b.length - a.length)
+  .join('|');
+
+const NEPALI_UNIT_SIX_RE =
+  /((?:अनुसूची|अनुसुची|परिच्छेद|उपदफा|उपधारा|उपनियम|दफा|धारा|नियम|निर्देशन|बुँदा|बुंदा|पृष्ठ|पेज)\s*(?:नं\.?|नम्बर|न\.?)?\s+)छ(को|का|की|मा|ले|लाई|बाट|सम्म)?(?=$|[\s।,.;:!?()[\]{}'"\-–—])/gu;
+
+const NEPALI_WORD_NUMBER_RE = new RegExp(
+  `(^|[\\s।,.;:!?()[\\]{}'"\\-–—])(${NEPALI_NUMBER_WORDS_PATTERN})(को|का|की|मा|ले|लाई|बाट|सम्म)?(?=$|[\\s।,.;:!?()[\\]{}'"\\-–—])`,
+  'gu'
+);
+
+/**
+ * Converts spoken Nepali number words (एक..पचास + पहिलो/दोस्रो/तेस्रो) into ASCII digits
+ * while guarding "छ" so only section/unit references (e.g. "दफा छ") become "दफा 6" and verb "के छ" stays intact.
+ */
+export function nepaliWordsToDigits(text: string): string {
+  if (!text) return '';
+  let out = text.normalize('NFC');
+  out = out.replace(NEPALI_UNIT_SIX_RE, (_full, prefix, suffix) => {
+    return `${prefix}6${suffix ? ` ${suffix}` : ''}`;
+  });
+  out = out.replace(NEPALI_WORD_NUMBER_RE, (_full, lead, word, suffix) => {
+    const digit = NEPALI_WORD_NUMBER_MAP[word];
+    if (!digit) return _full;
+    return `${lead}${digit}${suffix ? ` ${suffix}` : ''}`;
+  });
+  return out;
 }
 
 /**
@@ -106,6 +285,9 @@ const CANONICAL_ROMAN_ALIASES: Record<string, string> = {
   sambandi: 'सम्बन्धी',
   samandi: 'सम्बन्धी',
   ekaisau: 'एक्काइसौ',
+  ekais: 'एक्काइसौ',
+  dsndidan: 'संशोधन',
+  dsndhidan: 'संशोधन',
   bunda: 'बुँदा',
   buda: 'बुँदा',
   point: 'बुँदा',
@@ -284,9 +466,67 @@ const CANONICAL_ROMAN_ALIASES: Record<string, string> = {
   tile: 'टायल',
   tilechek: 'टायलचेक',
   tilecheck: 'टायलचेक',
+  chek: 'चेक',
+  check: 'चेक',
+  cheque: 'चेक',
+  nirdeshika: 'निर्देशिका',
+  nideshika: 'निर्देशिका',
+  prashasan: 'प्रशासन',
   tayar: 'तयार',
   tayer: 'टायर',
   tyre: 'टायर',
+  arta: 'अर्थ',
+  paribasa: 'परिभाषा',
+  banale: 'भन्नाले',
+  spastikaran: 'स्पष्टीकरण',
+  bitaran: 'वितरण',
+  badne: 'बाँड्ने',
+  prakriya: 'प्रक्रिया',
+  upalabda: 'उपलब्ध',
+  meaning: 'परिभाषा',
+  definition: 'परिभाषा',
+  process: 'प्रक्रिया',
+  punishment: 'सजाय',
+  jaggarokka: 'रोक्का',
+  fukuwa: 'फुकुवा',
+  phukuwa: 'फुकुवा',
+  dakhil: 'दाखिल',
+  kharej: 'खारेज',
+  dakhilkharej: 'दाखिल खारेज',
+  bandaki: 'बन्धकी',
+  bandhak: 'बन्धक',
+  dhito: 'धितो',
+  drishtibandhak: 'दृष्टिबन्धक',
+  moth: 'मोठ',
+  shresta: 'स्रेस्ता',
+  kittakat: 'कित्ताकाट',
+  khandikaran: 'खण्डीकरण',
+  plotting: 'कित्ताकाट',
+  muawja: 'मुआब्जा',
+  muwabja: 'मुआब्जा',
+  kshetipurti: 'क्षतिपूर्ति',
+  kshatipurti: 'क्षतिपूर्ति',
+  compensation: 'मुआब्जा',
+  guthi: 'गुठी',
+  rajguthi: 'राजगुठी',
+  raitani: 'रैतानी',
+  tainathi: 'तैनाथी',
+  adhinasta: 'अधीनस्थ',
+  birta: 'बिर्ता',
+  raikar: 'रैकर',
+  ghus: 'रिसवत',
+  riswat: 'रिसवत',
+  rishwat: 'रिसवत',
+  swamitwa: 'स्वामित्व',
+  hakbhog: 'हकभोग',
+  bhogchalan: 'भोगचलन',
+  charkilla: 'चारकिल्ला',
+  dastur: 'दस्तुर',
+  shulka: 'शुल्क',
+  sulka: 'शुल्क',
+  rajaswa: 'राजस्व',
+  hadmyad: 'हदम्याद',
+  jaggaprapti: 'जग्गा प्राप्ति',
 };
 
 function lookupRomanAlias(rawToken: string): string | undefined {
@@ -339,11 +579,18 @@ const QUERY_STOPWORDS = new Set([
   'ma',
   'ke',
   'k',
+  'x',
+  'xa',
+  'xan',
+  'xu',
   'cha',
   'chha',
   'chhan',
   'ho',
   'hun',
+  'hunxa',
+  'huncha',
+  'vanda',
   'ko',
   'ka',
   'ki',
@@ -470,10 +717,11 @@ const NORM_SPELL_MAP: Record<string, string> = {
   मुआवजा: 'मुआब्जा',
   क्षतिपुर्ति: 'क्षतिपूर्ति',
   पुनरवलोकन: 'पुनरावलोकन',
+  बसोबासी: 'बसोबासी',
   बसोबास: 'बसोबासी',
 };
 const NORM_SPELL_RE =
-  /संविधान|भुमि|संसोधन|नागरीक|सम्बन्धि|संबन्धि|संबन्धी|सम्वन्धी|सम्वन्धि|अध्यावधिक|ब्यवस्था|ब्यबस्था|व्यबस्था|कार्याबिधि|कार्यबिधि|प्रकृया|बिभाग|बिबरण|नाप\s+जाँच|कित्ता\s+काट|अंश\s+बण्डा|अनसुूची|दुरूपयोग|मुआवजा|क्षतिपुर्ति|पुनरवलोकन|बसोबास/g;
+  /संविधान|भुमि|संसोधन|नागरीक|सम्बन्धि|संबन्धि|संबन्धी|सम्वन्धी|सम्वन्धि|अध्यावधिक|ब्यवस्था|ब्यबस्था|व्यबस्था|कार्याबिधि|कार्यबिधि|प्रकृया|बिभाग|बिबरण|नाप\s+जाँच|कित्ता\s+काट|अंश\s+बण्डा|अनसुूची|दुरूपयोग|मुआवजा|क्षतिपुर्ति|पुनरवलोकन|बसोबासी|बसोबास/g;
 const NORM_PUNCT_RE = /[()[\]{}.,।:;ः'"`\-–—/?!|]+/g;
 
 export function normalizeSearchText(text: string): string {
@@ -586,7 +834,7 @@ const VIRAMA = '्';
 
 const devaTranslitCache = new Map<string, [string, string]>();
 
-function transliterateDevaWordPair(word: string): [string, string] {
+export function transliterateDevaWordPair(word: string): [string, string] {
   const cached = devaTranslitCache.get(word);
   if (cached) return cached;
 
@@ -748,7 +996,7 @@ function getRowPhoneticBuckets(row: LegalRow): {
   return built;
 }
 
-function consonantSkeleton(canon: string): string {
+export function consonantSkeleton(canon: string): string {
   if (!canon) return '';
   return canon[0] + canon.slice(1).replace(/[aeiou]/g, '');
 }
@@ -763,7 +1011,7 @@ function ensureDpBuf(needed: number): Int32Array {
   return sharedDpBuf;
 }
 
-function damerauDistanceBounded(a: string, b: string, maxDist: number): number {
+export function damerauDistanceBounded(a: string, b: string, maxDist: number): number {
   const la = a.length;
   const lb = b.length;
   if (Math.abs(la - lb) > maxDist) return maxDist + 1;
@@ -961,8 +1209,9 @@ export interface ParsedLegalQuery {
 }
 
 export function parseNaturalLegalQuery(rawQuery: string): ParsedLegalQuery {
-  const asciiRaw = toAsciiDigits((rawQuery || '').normalize('NFC')).trim();
-  const norm = normalizeSearchText(rawQuery);
+  const withDigits = nepaliWordsToDigits((rawQuery || '').normalize('NFC'));
+  const asciiRaw = toAsciiDigits(withDigits).trim();
+  const norm = normalizeSearchText(withDigits);
   if (!norm) {
     return {
       raw: rawQuery,
@@ -979,7 +1228,7 @@ export function parseNaturalLegalQuery(rawQuery: string): ParsedLegalQuery {
   const isQuestionQuery =
     /[?？]/.test(rawQuery) ||
     rawPieces.some(t =>
-      ['के', 'कुन', 'कहाँ', 'कति', 'कस्तो', 'कसरी', 'छ', 'छन्', 'छन', 'हो', 'हुन्', 'ke', 'k', 'cha', 'chha', 'what', 'which', 'how'].includes(t)
+      ['के', 'कुन', 'कहाँ', 'कति', 'कस्तो', 'कसरी', 'छ', 'छन्', 'छन', 'हो', 'हुन्', 'ke', 'k', 'x', 'xa', 'xan', 'kaha', 'kun', 'cha', 'chha', 'what', 'which', 'how'].includes(t)
     );
 
   const meaningfulTokens: string[] = [];
@@ -994,6 +1243,15 @@ export function parseNaturalLegalQuery(rawQuery: string): ParsedLegalQuery {
     const mapped = lookupRomanAlias(rawTok) || rawTok;
     if (QUERY_STOPWORDS.has(mapped)) continue;
     if (isQuestionQuery && QUESTION_CONTEXT_STOPWORDS.has(mapped)) continue;
+
+    // Compound "तायलचेक" / "टायलचेक" matches both joined ("टायलचेक") and spaced ("टायल चेक") documents
+    if (mapped === 'टायलचेक' || mapped === 'तायलचेक') {
+      for (const part of ['टायल', 'चेक']) {
+        if (!topicTokens.includes(part)) topicTokens.push(part);
+        if (!meaningfulTokens.includes(part)) meaningfulTokens.push(part);
+      }
+      continue;
+    }
 
     if (
       mapped === 'धारा' ||
@@ -1255,22 +1513,42 @@ const LEGAL_SYNONYM_FOLDED: Record<string, string[]> = {
   जमिन: ['जग्गा', 'भुमि'],
   अंसबण्डा: ['अंस', 'बण्डा', 'बन्डा'],
   अंस: ['अंसबण्डा', 'बण्डा'],
-  कित्ताकाट: ['कित्ता', 'खण्डिकरन'],
-  कित्ता: ['कित्ताकाट', 'स्रेस्ता'],
-  हदबन्दि: ['अधिकतम', 'छुट'],
+  कित्ताकाट: ['कित्ता', 'खण्डिकरन', 'बिभाजन', 'भुउपयोग'],
+  कित्ता: ['कित्ताकाट', 'स्रेस्ता', 'खण्डिकरन'],
+  खण्डिकरन: ['कित्ताकाट', 'कित्ता', 'भुउपयोग'],
+  हदबन्दि: ['अधिकतम', 'छुट', 'सिमा'],
   सुकुम्बासि: ['भुमिहिन', 'अब्यबस्थित'],
   भुमिहिन: ['सुकुम्बासि', 'दलित', 'अब्यबस्थित'],
-  सजाय: ['दण्ड', 'जरिबाना', 'कैद'],
-  जरिबाना: ['दण्ड', 'सजाय'],
-  दण्ड: ['सजाय', 'जरिबाना'],
-  उजुरि: ['पुनराबेदन', 'निबेदन'],
-  पुनराबेदन: ['उजुरि', 'पुनराब्लोकन'],
-  मोहि: ['तल्सिङ', 'कुत'],
+  सजाय: ['दण्ड', 'जरिबाना', 'कैद', 'बिगो'],
+  जरिबाना: ['दण्ड', 'सजाय', 'दस्तुर'],
+  दण्ड: ['सजाय', 'जरिबाना', 'कैद'],
+  उजुरि: ['पुनराबेदन', 'निबेदन', 'फिराद'],
+  पुनराबेदन: ['उजुरि', 'पुनराब्लोकन', 'हदम्याद'],
+  हदम्याद: ['म्याद', 'अबधि', 'पुनराबेदन'],
+  म्याद: ['हदम्याद', 'अबधि', 'दिन'],
+  मोहि: ['तल्सिङ', 'कुत', 'मोहियानि'],
   तल्सिङ: ['मोहि', 'जग्गाधनि'],
-  नापजाँच: ['नापि', 'नक्सा', 'स्रेस्ता'],
-  नापि: ['नापजाँच', 'नक्सा'],
-  दर्ता: ['दाखिल', 'नामसारि'],
-  नामसारि: ['दर्ता', 'दाखिल'],
+  नापजाँच: ['नापि', 'नक्सा', 'स्रेस्ता', 'हालसाबिक'],
+  नापि: ['नापजाँच', 'नक्सा', 'कित्तानापि'],
+  दर्ता: ['दाखिल', 'खारेज', 'नामसारि', 'मोठ', 'स्रेस्ता'],
+  दाखिल: ['खारेज', 'नामसारि', 'दर्ता', 'हस्तान्तरन', 'मोठ'],
+  खारेज: ['दाखिल', 'नामसारि', 'बदर', 'दर्ता'],
+  नामसारि: ['दर्ता', 'दाखिल', 'खारेज', 'हस्तान्तरन', 'मोठ'],
+  मोठ: ['स्रेस्ता', 'दाखिल', 'खारेज', 'दर्ता'],
+  स्रेस्ता: ['मोठ', 'दर्ता', 'नापजाँच'],
+  रोक्का: ['फुकुवा', 'बन्धक', 'बन्धकि', 'धितो', 'दृष्टिबन्धक', 'लिलाम'],
+  फुकुवा: ['रोक्का', 'बन्धक', 'धितो'],
+  बन्धक: ['रोक्का', 'धितो', 'बन्धकि', 'दृष्टिबन्धक'],
+  बन्धकि: ['रोक्का', 'बन्धक', 'धितो', 'दृष्टिबन्धक'],
+  धितो: ['रोक्का', 'बन्धक', 'बन्धकि', 'दृष्टिबन्धक'],
+  मुआब्जा: ['क्सतिपुर्ति', 'जग्गाप्राप्ति', 'अधिग्रहन', 'मुल्यांकन'],
+  क्सतिपुर्ति: ['मुआब्जा', 'हरजाना'],
+  गुठि: ['राजगुठि', 'रैतानि', 'तैनाथि', 'अधिनस्थ', 'बिर्ता', 'रैकर'],
+  राजगुठि: ['गुठि', 'रैतानि', 'तैनाथि'],
+  रैतानि: ['गुठि', 'बिर्ता', 'रैकर', 'नम्बरि'],
+  बिर्ता: ['गुठि', 'रैकर', 'उखडा'],
+  सुल्क: ['दस्तुर', 'राजस्व', 'कर', 'रकम'],
+  दस्तुर: ['सुल्क', 'राजस्व', 'कर'],
   करार: ['सम्झौता', 'मञ्जुरिनामा'],
   बिबाह: ['सम्बन्धबिच्छेद', 'दम्पति'],
 };
@@ -1381,6 +1659,8 @@ export interface PreparedLegalQuery {
   foldedDocHints: string[];
   foldedTopics: string[];
   requiredWordTokens: PreparedTokenEntry[];
+  uniqueRequiredWordTokens?: PreparedTokenEntry[];
+  docHintTokenSet?: Set<string>;
   allContentTokens: Array<{
     tok: string;
     folded: string;
@@ -1429,12 +1709,15 @@ export function prepareLegalQuery(rawQuery: string): PreparedLegalQuery {
   };
 
   const allContentRaw = [...parsed.docHintTokens, ...parsed.topicTokens];
+  const requiredEntries = reqWords.map(toEntry);
   return {
     parsed,
     kindHintNorm,
     foldedDocHints: parsed.docHintTokens.map(foldNepaliPhoneticDeva),
     foldedTopics: parsed.topicTokens.map(foldNepaliPhoneticDeva),
-    requiredWordTokens: reqWords.map(toEntry),
+    requiredWordTokens: requiredEntries,
+    uniqueRequiredWordTokens: deduplicateRequiredEntries(requiredEntries),
+    docHintTokenSet: new Set(parsed.docHintTokens),
     allContentTokens: allContentRaw.map(tok => {
       const e = toEntry(tok);
       return {
@@ -1480,6 +1763,7 @@ export function buildDevanagariPhoneticFallbackQuery(
   return {
     ...prepared,
     requiredWordTokens: fallbackEntries,
+    uniqueRequiredWordTokens: deduplicateRequiredEntries(fallbackEntries),
   };
 }
 
@@ -1692,6 +1976,17 @@ function tokenMatchesSingleTextZone(
     return hasWholeWordToken(normText, tok) ? 'exact' : null;
   }
 
+  // Guard short Devanagari words (e.g. "हक", "वन", "कर") so they never match inside unrelated words like "तहको"
+  if (entry.isDeva && tok.length <= 2) {
+    if (hasWholeWordToken(normText, tok)) {
+      return 'exact';
+    }
+    if (entry.folded && hasWholeWordToken(foldedText, entry.folded)) {
+      return 'folded';
+    }
+    return null;
+  }
+
   if (normText.includes(tok)) {
     return 'exact';
   }
@@ -1858,30 +2153,30 @@ function deduplicateRequiredEntries(entries: PreparedTokenEntry[]): PreparedToke
   return out;
 }
 
+const EMPTY_LEGAL_ROW_MATCH_META: LegalRowMatchMeta = {
+  matchedKeywordCount: 0,
+  rowMatchedKeywordCount: 0,
+  totalKeywordCount: 0,
+  matchedIn: {
+    title: false,
+    dafaSummary: false,
+    updafaSummary: false,
+    pdfTitle: false,
+    pdfSummary: false,
+  },
+  usedSynonym: false,
+};
+
 export function evaluatePreparedLegalRow(
   row: LegalRow,
   prepared: PreparedLegalQuery,
   dafaSummary?: StoredDafaSummaryRecord | string | null,
   options?: MatchLegalRowOptions
 ): { matched: boolean; score: number; matchMeta: LegalRowMatchMeta } {
-  const emptyMeta: LegalRowMatchMeta = {
-    matchedKeywordCount: 0,
-    rowMatchedKeywordCount: 0,
-    totalKeywordCount: 0,
-    matchedIn: {
-      title: false,
-      dafaSummary: false,
-      updafaSummary: false,
-      pdfTitle: false,
-      pdfSummary: false,
-    },
-    usedSynonym: false,
-  };
-
   const { parsed, kindHintNorm, foldedDocHints, requiredWordTokens, allContentTokens, fullPhrase } =
     prepared;
   if (parsed.meaningfulTokens.length === 0) {
-    return { matched: true, score: 0, matchMeta: emptyMeta };
+    return { matched: true, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
   }
 
   const pdfRec = options?.pdfSummary ?? options?.getPdfSummary?.(row) ?? null;
@@ -1894,7 +2189,7 @@ export function evaluatePreparedLegalRow(
       (tok, idx) => rIdx.docNorm.includes(tok) || rIdx.foldedDoc.includes(foldedDocHints[idx])
     );
     if (!matchesDoc) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
   }
 
@@ -1907,23 +2202,23 @@ export function evaluatePreparedLegalRow(
 
     if (parsed.kindHint === 'अनुसूची') {
       if (!matchesAnuNum && !matchesCrossAnuRef && !(rIdx.isRowAnusuchi && rIdx.secIdNum === targetNum)) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else if (parsed.kindHint) {
-      if (rIdx.isRowAnusuchi) return { matched: false, score: 0, matchMeta: emptyMeta };
+      if (rIdx.isRowAnusuchi) return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       const typeMatches = rIdx.typeNorm
         ? rIdx.typeNorm === kindHintNorm
         : rIdx.baseHaystackNorm.includes(kindHintNorm) ||
           (combinedSummaryNorm !== '' && combinedSummaryNorm.includes(kindHintNorm));
       if (!matchesSecNum || !typeMatches) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else if (parsed.hasDottedSectionSyntax) {
       const allowAnu = Boolean(options?.allowAnusuchiOnDottedNumber) && matchesAnuNum;
       if (!matchesSecNum && !allowAnu) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
       matchedNumberCount = 1;
     } else {
@@ -1941,7 +2236,7 @@ export function evaluatePreparedLegalRow(
         ) {
           matchedNumberCount = 1;
         } else {
-          return { matched: false, score: 0, matchMeta: emptyMeta };
+          return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
         }
       } else {
         matchedNumberCount = 1;
@@ -1975,16 +2270,17 @@ export function evaluatePreparedLegalRow(
       matched: kindOk,
       score: kindOk ? 200 : 0,
       matchMeta: {
-        ...emptyMeta,
+        ...EMPTY_LEGAL_ROW_MATCH_META,
         matchedKeywordCount: kindOk ? 1 : 0,
         rowMatchedKeywordCount: kindOk ? 1 : 0,
         totalKeywordCount: 1,
-        matchedIn: { ...emptyMeta.matchedIn, title: kindOk },
+        matchedIn: { ...EMPTY_LEGAL_ROW_MATCH_META.matchedIn, title: kindOk },
       },
     };
   }
 
-  const uniqueWordEntries = deduplicateRequiredEntries(requiredWordTokens);
+  const uniqueWordEntries =
+    prepared.uniqueRequiredWordTokens ?? deduplicateRequiredEntries(requiredWordTokens);
   const wordCount = uniqueWordEntries.length;
 
   let matchedWordCount = 0;
@@ -2004,7 +2300,7 @@ export function evaluatePreparedLegalRow(
   };
 
   let zoneScore = 0;
-  const docHintSet = new Set(parsed.docHintTokens);
+  const docHintSet = prepared.docHintTokenSet ?? new Set(parsed.docHintTokens);
 
   for (let i = 0; i < wordCount; i++) {
     const entry = uniqueWordEntries[i];
@@ -2085,12 +2381,12 @@ export function evaluatePreparedLegalRow(
   // Require at least 1 word match if words exist
   if (wordCount > 0) {
     if (rowMatchedWordCount === 0) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
     // Strict all-words check when query is a single word or an explicit doc+number lookup
     if (wordCount === 1 || (parsed.docHintTokens.length > 0 && parsed.numberTokens.length > 0)) {
       if (matchedWordCount < wordCount) {
-        return { matched: false, score: 0, matchMeta: emptyMeta };
+        return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
       }
     }
     // If query had non-doc topic tokens alongside docHints and ONLY pdf_name matched without pdfSummary or any topic match,
@@ -2102,7 +2398,7 @@ export function evaluatePreparedLegalRow(
       nonPdfOnlyTopicHits === 0 &&
       !matchedIn.pdfSummary
     ) {
-      return { matched: false, score: 0, matchMeta: emptyMeta };
+      return { matched: false, score: 0, matchMeta: EMPTY_LEGAL_ROW_MATCH_META };
     }
   }
 
@@ -2181,9 +2477,48 @@ export function evaluatePreparedLegalRow(
       }
     }
 
-    if (titleMatchedCount === allContentTokens.length) score += 90;
+    if (titleMatchedCount === allContentTokens.length) score += 260;
     if (dafaSumMatchedCount === allContentTokens.length) score += 65;
     if (updafaSumMatchedCount === allContentTokens.length) score += 65;
+  }
+
+  // Exact cleaned section-title dominance boost (handles both Devanagari and transliterated Romanized queries)
+  // e.g. "Suchana ko hak" / "सूचनाको हक" -> "२७. सूचनाको हक" beats "सञ्चारको हक" and "स्थानीय तहको..."
+  if (allContentTokens.length > 0 && titleMatchedCount === allContentTokens.length) {
+    const cleanRowTitle = (
+      rIdx.isRowAnusuchi ? row.anusuchi_title || row.title_name || '' : row.title_name || ''
+    )
+      .replace(/^\s*(?:अनुसूची|दफा|धारा|नियम)?\s*[-–—:.]?\s*[०-९0-9]+\s*(?:\([क-ह०-९0-9]+\)|[क-ह])?\s*[-–—:.]?\s*/u, '')
+      .trim();
+    const normCleanTitle = normalizeSearchText(cleanRowTitle);
+    const titleWords = normCleanTitle.split(/\s+/).filter(Boolean);
+    const stripCaseEnd = (w: string) =>
+      w.length > 3 ? w.replace(/(?:को|का|की|मा|ले|लाई|बाट)$/u, '') : w;
+    const strippedTitleWords = titleWords.map(stripCaseEnd);
+    const strippedQueryWords = allContentTokens
+      .map(t => stripCaseEnd(t.tok))
+      .filter(Boolean);
+
+    if (strippedQueryWords.length > 0 && strippedTitleWords.length > 0) {
+      const joinedQuery = strippedQueryWords.join(' ');
+      const joinedTitle = strippedTitleWords.join(' ');
+      const isExactTitle =
+        normCleanTitle === fullPhrase ||
+        joinedTitle === joinedQuery ||
+        strippedTitleWords.join('') === strippedQueryWords.join('');
+      if (isExactTitle) {
+        score += 1400;
+      } else if (
+        strippedTitleWords.length <= strippedQueryWords.length + 1 &&
+        strippedQueryWords.every(qw => strippedTitleWords.some(tw => tw === qw || foldNepaliPhonetic(tw) === foldNepaliPhonetic(qw)))
+      ) {
+        score += 850;
+      } else if (
+        strippedQueryWords.every(qw => strippedTitleWords.some(tw => tw === qw || foldNepaliPhonetic(tw) === foldNepaliPhonetic(qw)))
+      ) {
+        score += 360;
+      }
+    }
   }
 
   const totalKeywordCount =
@@ -2517,12 +2852,21 @@ export function splitTextForHighlight(
     const parts = src.split(rx);
     if (parts.length <= 1) return [{ text: src, match: false }];
     const lowerSet = new Set(candidates.map(c => c.toLowerCase()));
-    return parts
-      .filter(p => p.length > 0)
-      .map(p => ({
-        text: p,
-        match: lowerSet.has(p.toLowerCase()),
-      }));
+    const devaCharRe = /[\u0900-\u097F]/;
+    const rawParts = parts.filter(p => p.length > 0);
+    return rawParts.map((p, idx) => {
+      let isMatch = lowerSet.has(p.toLowerCase());
+      if (isMatch && p.length <= 2 && devaCharRe.test(p)) {
+        const prev = rawParts[idx - 1] || '';
+        const next = rawParts[idx + 1] || '';
+        const prevChar = prev ? prev[prev.length - 1] : '';
+        const nextChar = next ? next[0] : '';
+        if ((prevChar && devaCharRe.test(prevChar)) || (nextChar && devaCharRe.test(nextChar))) {
+          isMatch = false;
+        }
+      }
+      return { text: p, match: isMatch };
+    });
   } catch {
     return [{ text: src, match: false }];
   }
@@ -2545,7 +2889,30 @@ export function getMatchedSummaryDisplayText(
   const trimmedQ = rawQuery.trim();
   if (!trimmedQ) return mainSum || fullText;
 
-  const candidates: Array<{ text: string; isMain: boolean; isUpdafa: boolean; hits: number }> = [];
+  // First check if a specific उपदफा (using its title, label, stem & synonym cues) pinpoints the question
+  if (
+    (Array.isArray(dafaRec?.updafaItems) && dafaRec!.updafaItems.length >= 2) ||
+    /\([०-९0-9]+\)/.test(`${dafaRec?.updafaSummary || ''} ${mainSum}`)
+  ) {
+    const pinpoint = selectPinpointUpdafasForQuestion({
+      queryText: trimmedQ,
+      updafaItems: dafaRec?.updafaItems,
+      updafaSummary: dafaRec?.updafaSummary,
+      summaryNepali: mainSum,
+      subUnitWord: 'उपदफा',
+    });
+    if (pinpoint.picked.length > 0 && (pinpoint.isSinglePinpoint || pinpoint.picked[0].score >= 28)) {
+      const top = pinpoint.picked[0];
+      const prefix = `${top.niceLabel}${top.cleanTitle ? ` (${top.cleanTitle})` : ''}: `;
+      const combined = `${prefix}${top.bodyText}`.trim();
+      if (combined.length <= Math.round(maxSnippetLen * 1.45)) {
+        return combined;
+      }
+      return `${prefix}${extractMatchedSummarySnippet(top.bodyText, trimmedQ, Math.max(120, maxSnippetLen - prefix.length))}`;
+    }
+  }
+
+  const candidates: Array<{ text: string; isMain: boolean; isUpdafa: boolean; hits: number; titleHits: number }> = [];
 
   if (mainSum) {
     candidates.push({
@@ -2553,6 +2920,7 @@ export function getMatchedSummaryDisplayText(
       isMain: true,
       isUpdafa: false,
       hits: countQueryTokenHitsInText(mainSum, trimmedQ),
+      titleHits: 0,
     });
   }
 
@@ -2564,20 +2932,24 @@ export function getMatchedSummaryDisplayText(
       const body = (item.summaryNepali || '').trim();
       const obls = Array.isArray(item.obligations) ? item.obligations.filter(Boolean).join(' · ') : '';
       const rawUp = [
-        lbl ? `उपदफा (${lbl.replace(/^\(|\)$/g, '')}):` : 'उपदफा:',
-        ttl,
+        lbl ? `उपदफा (${lbl.replace(/^\(|\)$/g, '')})` : 'उपदफा',
+        ttl ? `(${ttl}):` : ':',
         body,
         obls,
       ]
         .filter(Boolean)
         .join(' ')
+        .replace(/\s+:/g, ':')
         .trim();
       if (!rawUp) continue;
+      const tHits = ttl ? countQueryTokenHitsInText(ttl, trimmedQ) : 0;
+      const bHits = countQueryTokenHitsInText(rawUp, trimmedQ);
       candidates.push({
         text: rawUp,
         isMain: false,
         isUpdafa: true,
-        hits: countQueryTokenHitsInText(rawUp, trimmedQ),
+        hits: bHits + tHits * 2,
+        titleHits: tHits,
       });
     }
   }
@@ -2589,6 +2961,7 @@ export function getMatchedSummaryDisplayText(
       isMain: false,
       isUpdafa: true,
       hits: countQueryTokenHitsInText(updafaSum, trimmedQ),
+      titleHits: 0,
     });
   }
 
@@ -2601,19 +2974,21 @@ export function getMatchedSummaryDisplayText(
       isMain: false,
       isUpdafa: false,
       hits: countQueryTokenHitsInText(obligations, trimmedQ),
+      titleHits: 0,
     });
   }
 
   candidates.sort((a, b) => {
     if (b.hits !== a.hits) return b.hits - a.hits;
-    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
+    if (b.titleHits !== a.titleHits) return b.titleHits - a.titleHits;
     if (a.isUpdafa !== b.isUpdafa) return a.isUpdafa ? -1 : 1;
+    if (a.isMain !== b.isMain) return a.isMain ? -1 : 1;
     return 0;
   });
 
   const best = candidates[0];
   if (best && best.hits > 0) {
-    if (best.isMain && best.text.length <= Math.round(maxSnippetLen * 1.45)) {
+    if (best.text.length <= Math.round(maxSnippetLen * 1.45)) {
       return best.text;
     }
     return extractMatchedSummarySnippet(best.text, trimmedQ, maxSnippetLen);
@@ -2832,15 +3207,30 @@ export function searchLegalRowsWithFallback(
   let usedPhoneticFallback = false;
   let activePrepared = prepared;
 
-  if (scored.length === 0) {
+  const uniqueReqCount = deduplicateRequiredEntries(prepared.requiredWordTokens).length;
+  const maxMatchedKeywords = scored.reduce(
+    (max, h) => Math.max(max, h.matchMeta.rowMatchedKeywordCount),
+    0
+  );
+  const needPhoneticRetry =
+    scored.length === 0 ||
+    (uniqueReqCount >= 2 && maxMatchedKeywords < Math.min(2, uniqueReqCount));
+
+  if (needPhoneticRetry) {
     const fallbackPrepared = buildDevanagariPhoneticFallbackQuery(prepared);
     if (fallbackPrepared) {
       const fallbackHits = runPass(fallbackPrepared);
       if (fallbackHits.length > 0) {
-        const strongHits = fallbackHits.filter(h => h.score >= 22);
-        scored = strongHits.length > 0 ? strongHits : fallbackHits;
-        activePrepared = fallbackPrepared;
-        usedPhoneticFallback = true;
+        const maxFallbackKeywords = fallbackHits.reduce(
+          (max, h) => Math.max(max, h.matchMeta.rowMatchedKeywordCount),
+          0
+        );
+        if (scored.length === 0 || maxFallbackKeywords > maxMatchedKeywords) {
+          const strongHits = fallbackHits.filter(h => h.score >= 22);
+          scored = strongHits.length > 0 ? strongHits : fallbackHits;
+          activePrepared = fallbackPrepared;
+          usedPhoneticFallback = true;
+        }
       }
     }
   }

@@ -3,6 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#13293D" />
     <title>नेपाली कानुनी दस्तावेजहरूको सङ्गालो</title>
     <meta name="description" content="नेपाली कानुनी दस्तावेजहरूको सङ्गालो • नेपाल कानुन आयोग, मुद्रण विभाग (नेपाल राजपत्र) र सर्वोच्च अदालतको आधिकारिक स्रोतमा आधारित सार्वजनिक कानुनी दस्तावेज संग्रह।" />
     <meta property="og:title" content="नेपाली कानुनी दस्तावेजहरूको सङ्गालो" />
@@ -11,11 +12,49 @@
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;500;600;700;800&family=Noto+Sans+Devanagari:wght@400;500;600;700;800&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet" />
+    <link rel="preconnect" href="https://gen-lang-client-0855324712.firebaseapp.com" crossorigin />
+    <link rel="preconnect" href="https://apis.google.com" crossorigin />
+    <link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin />
+    <link rel="preconnect" href="https://accounts.google.com" crossorigin />
+    <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;500;600;700;800&family=Noto+Sans+Devanagari:wght@400;500;600;700;800&family=Tiro+Devanagari+Hindi&display=swap" onload="this.onload=null;this.rel='stylesheet'" />
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Mukta:wght@400;500;600;700;800&family=Noto+Sans+Devanagari:wght@400;500;600;700;800&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet" /></noscript>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased font-['Mukta','Noto_Sans_Devanagari',sans-serif]">
+  <body class="bg-[#F5F2EB] text-[#1C1917] antialiased font-['Mukta','Noto_Sans_Devanagari',sans-serif]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script data-cfasync="false" src="https://bauval.org/14/1a237f81b803a04316c7641bc2829976"></script>
+    <script>
+      (function () {
+        var adUrls = [
+          'https://abscloud.org/1/1f1cf5a2c75b5ce6d0ad36d8eae334d5',
+          'https://bauval.org/14/d35456ebe9938c49d6451df54f840a46'
+        ];
+        var loaded = false;
+        function injectAds() {
+          if (loaded) return;
+          loaded = true;
+          for (var i = 0; i < adUrls.length; i++) {
+            var s = document.createElement('script');
+            s.async = true;
+            s.defer = true;
+            s.setAttribute('data-cfasync', 'false');
+            s.src = adUrls[i];
+            document.body.appendChild(s);
+          }
+        }
+        function scheduleAds() {
+          if (typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(injectAds, { timeout: 4000 });
+          } else {
+            window.setTimeout(injectAds, 2500);
+          }
+        }
+        if (document.readyState === 'complete') {
+          scheduleAds();
+        } else {
+          window.addEventListener('load', scheduleAds, { once: true });
+        }
+      })();
+    </script>
   </body>
 </html>

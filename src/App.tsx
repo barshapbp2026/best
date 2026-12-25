@@ -1,6 +1,5 @@
-import React, { useState, useMemo, useEffect, useCallback, useRef, Suspense, lazy, startTransition } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef, Suspense, startTransition } from 'react';
 import {
-  getRedirectResult,
   onAuthStateChanged,
   signOut,
   User,
@@ -13,56 +12,69 @@ import type { AdminSubWindow } from './components/AdminFolderView';
 import type { ActiveChatContext } from './components/LegalChatbotDrawer';
 import { LegalDisclaimerNotice } from './components/LegalDisclaimerNotice';
 import { QuickFinderBar } from './components/QuickFinderBar';
-import { AdSlot } from './components/AdSlot';
+import { AdsterraBanner } from './components/AdsterraBanner';
 import {
   FloatingAiAssistantWidget,
   type VoiceActionPayload,
 } from './components/FloatingAiAssistantWidget';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 
-const JillaSamitiPurjaPrakriyaView = lazy(() =>
+const JillaSamitiPurjaPrakriyaView = lazyWithRetry(() =>
   import('./components/JillaSamitiPurjaPrakriyaView').then(m => ({
     default: m.JillaSamitiPurjaPrakriyaView,
   }))
 );
-const TenColumnTable = lazy(() =>
+const HalsabikPrakriyaView = lazyWithRetry(() =>
+  import('./components/HalsabikPrakriyaView').then(m => ({
+    default: m.HalsabikPrakriyaView,
+  }))
+);
+const TenColumnTable = lazyWithRetry(() =>
   import('./components/TenColumnTable').then(m => ({ default: m.TenColumnTable }))
 );
-const PdfUploadView = lazy(() =>
+const PdfUploadView = lazyWithRetry(() =>
   import('./components/PdfUploadView').then(m => ({ default: m.PdfUploadView }))
 );
-const AdminFolderView = lazy(() =>
+const AdminFolderView = lazyWithRetry(() =>
   import('./components/AdminFolderView').then(m => ({ default: m.AdminFolderView }))
 );
-const MarkdownPdfSyncView = lazy(() =>
+const MarkdownPdfSyncView = lazyWithRetry(() =>
   import('./components/MarkdownPdfSyncView').then(m => ({ default: m.MarkdownPdfSyncView }))
 );
-const CompareView = lazy(() =>
+const CompareView = lazyWithRetry(() =>
   import('./components/CompareView').then(m => ({ default: m.CompareView }))
 );
-const TenColumnModal = lazy(() =>
+const TenColumnModal = lazyWithRetry(() =>
   import('./components/TenColumnModal').then(m => ({ default: m.TenColumnModal }))
 );
-const PdfViewerModal = lazy(() =>
+const PdfViewerModal = lazyWithRetry(() =>
   import('./components/PdfViewerModal').then(m => ({ default: m.PdfViewerModal }))
 );
-const PdfSummaryModal = lazy(() =>
+const PdfSummaryModal = lazyWithRetry(() =>
   import('./components/PdfSummaryModal').then(m => ({ default: m.PdfSummaryModal }))
 );
-const MasterSummaryHubModal = lazy(() =>
+const MasterSummaryHubModal = lazyWithRetry(() =>
   import('./components/MasterSummaryHubModal').then(m => ({ default: m.MasterSummaryHubModal }))
 );
-const LegalChatbotDrawer = lazy(() =>
+const LegalChatbotDrawer = lazyWithRetry(() =>
   import('./components/LegalChatbotDrawer').then(m => ({ default: m.LegalChatbotDrawer }))
 );
-const PrivacyPolicyModal = lazy(() =>
+const PrivacyPolicyModal = lazyWithRetry(() =>
   import('./components/PrivacyPolicyModal').then(m => ({ default: m.PrivacyPolicyModal }))
 );
-const TermsOfUseModal = lazy(() =>
+const TermsOfUseModal = lazyWithRetry(() =>
   import('./components/TermsOfUseModal').then(m => ({ default: m.TermsOfUseModal }))
 );
-const ExternalAiPromptModal = lazy(() =>
+const ExternalAiPromptModal = lazyWithRetry(() =>
   import('./components/ExternalAiPromptModal').then(m => ({ default: m.ExternalAiPromptModal }))
 );
+const LegalReportAndAnalyzerModal = lazyWithRetry(() =>
+  import('./components/LegalReportAndAnalyzerModal').then(m => ({
+    default: m.LegalReportAndAnalyzerModal,
+  }))
+);
+import type { LegalToolInitialSeed } from './components/LegalReportAndAnalyzerModal';
 
 const LazyViewFallback: React.FC = () => (
   <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-xs sm:text-sm text-slate-600 animate-pulse">
@@ -80,12 +92,29 @@ import {
   GitHubRepoPdfDiffItem,
   ApprovedRepoDocumentEntry,
   ExternalAiModalTarget,
+  SabdakoshEntry,
+  BatchProgressState,
 } from './types';
-import { canonicalPdfKey, isAnusuchiRow } from './utils/urlUtils';
+import {
+  canonicalDedupDocKey,
+  canonicalPdfKey,
+  getDisplaySectionId,
+  getDisplaySectionTitle,
+  isAnusuchiRow,
+  isLinkingCompendiumFolder,
+} from './utils/urlUtils';
 import { toDeva } from './utils/markdownUtils';
 import { buildDafaSummaryDocId, findBestDafaRecordForRow } from './utils/summaryDocIds';
+import { overlayCleanHeadersOntoRows } from './utils/externalAiAutoSync';
+import { buildSectionSpokenNepali } from './utils/cleanSpokenNepali';
+import { groupPortalSearchMatchesByDocument } from './utils/localVoiceAssistant';
+import {
+  scheduleSilentAiPreload,
+  syncRowsWithSemanticBrain,
+} from './utils/localSemanticBrain';
 import {
   clearClientAuthRole,
+  ensurePdfDafaShardLoaded,
   fetchAuthRoleFromServer,
   getLastAuthRoleError,
   listAllCachedDafaSummaries,
@@ -93,15 +122,14 @@ import {
   listCachedUpdafaInventory,
   migrateSummariesAndMetadataToTurso,
   triggerUpdafaInventoryScan,
+  fetchSabdakoshFromTursoOrStatic,
 } from './services/tursoSummaryStore';
 import {
   buildRowSummarySearchText,
   canonicalizeRomanToken,
   foldNepaliPhonetic,
-  matchesPreparedLegalRow,
   normalizeSearchText,
   prepareLegalQuery,
-  scorePreparedLegalRowMatch,
 } from './utils/legalSearch';
 import {
   computePendingFirestoreSyncRecords,
@@ -112,7 +140,18 @@ import {
 import { computeSummaryCoverage, toDevaDigits } from './utils/summaryCoverage';
 import { useAppBackNavigation } from './utils/useAppBackNavigation';
 import { safeFetchJson } from './utils/safeFetchJson';
-import { signInWithGoogleUnified } from './utils/userGeminiKeySession';
+import {
+  AUTH_ERROR_EVENT,
+  attemptSilentGoogleSessionRestore,
+  consumePendingGoogleRedirectResult,
+  signInWithGoogleUnified,
+} from './utils/userGeminiKeySession';
+import {
+  clearInMemoryGoogleSession,
+  clearServerAuthSessionCookie,
+  getActiveAuthUser,
+  subscribeActiveAuthUser,
+} from './utils/googleAuthSession';
 import {
   filterUnsyncedGithubDiffs,
   markGithubPdfSyncedInStorage,
@@ -121,6 +160,12 @@ import {
   canonicalDocPathKey,
   canonicalFilenameKey,
 } from './utils/githubSyncStorage';
+import {
+  subscribeActiveSpeechState,
+  stopAllVoicePlayback,
+  type ActiveSpeechState,
+} from './utils/voiceAudioPlayer';
+import { triggerTapHaptic } from './utils/hapticFeedback';
 
 // Lightweight 72 KB document index for instant first paint; large datasets hydrate asynchronously
 import documentsSummaryData from './data/documents_summary.json';
@@ -132,12 +177,16 @@ import {
   BookOpen,
   Database,
   FilePlus2,
-  Columns,
   CheckCircle2,
   GitCompare,
   ShieldCheck,
   BellRing,
   X,
+  Loader2,
+  ChevronLeft,
+  ChevronRight,
+  Volume2,
+  Square,
 } from 'lucide-react';
 
 interface FolderConfig {
@@ -153,10 +202,10 @@ const FOLDERS_CONFIG: FolderConfig[] = [
   {
     id: 'folder-1',
     folderId: '१.',
-    folderName: '१. नेपालको संबिधान र मुलुकी ऐन',
-    shortLabel: '१. नेपालको संबिधान र मुलुकी ऐन',
+    folderName: '१. नेपालको संबिधान र मुलुकी संहिता',
+    shortLabel: '१. संबिधान र संहिता',
     themeColor: 'red',
-    description: 'नेपालको संविधान (२०७२), मुलुकी अपराध संहिता २०७४, मुलुकी देवानी संहिता २०७४ तथा फौजदारी कार्यविधि संहिता र नियमावलीका मूल संवैधानिक तथा संहितागत दस्तावेजहरू।',
+    description: 'नेपालको संविधान (दोस्रो संशोधन २०७७), मुलुकी देवानी संहिता २०७४, मुलुकी अपराध संहिता २०७४ तथा फौजदारी कार्यविधि संहिता र नियमावलीका मूल संवैधानिक तथा संहितागत दस्तावेजहरू।',
   },
   {
     id: 'folder-2',
@@ -191,12 +240,20 @@ const FOLDERS_CONFIG: FolderConfig[] = [
     description: '५.१. भूमि प्रशासन (तेस्रो संशोधन २०८२) निर्देशिका २०८१, ५.२. जग्गा नापजाँच तथा नक्सा स्रेस्ता अद्यावधिक निर्देशिका २०८१ र ५.३.१., ५.३.३.–५.३.७. (संगालो–५ तथा ७ देखि ११ सम्मका ६ स्वतन्त्र निर्देशिका र कार्यविधिहरू)।',
   },
   {
+    id: 'folder-7',
+    folderId: '७.',
+    folderName: '७. अदालत',
+    shortLabel: '७. अदालत',
+    themeColor: 'purple',
+    description: 'सर्वोच्च अदालत ऐन २०४८, प्रशासकीय अदालत ऐन २०७६, राज्य अदालत उन्मूलन ऐन २०१७ तथा सैनिक अदालत नियमावली २०६४।',
+  },
+  {
     id: 'folder-8',
     folderId: '८.',
-    folderName: '८. अख्तियार दुरुपयोग अनुसन्धान आयोग',
-    shortLabel: '८. अख्तियार',
+    folderName: '८. आयोग',
+    shortLabel: '८. आयोग',
     themeColor: 'indigo',
-    description: 'अख्तियार दुरुपयोग अनुसन्धान आयोग र भ्रष्टाचार निवारण ऐन २०५९ अन्तर्गतका सुशासन तथा छानबिन सम्बन्धी दफाहरू।',
+    description: 'अख्तियार दुरुपयोग अनुसन्धान आयोग, लोक सेवा, निर्वाचन, मानव अधिकार, महिला, दलित, थारु, मधेशी, मुस्लिम, आदिवासी जनजाति, समावेशी, प्राकृतिक स्रोत तथा वित्त र अन्य आयोगका ऐन तथा नियमावलीहरू।',
   },
   {
     id: 'folder-9',
@@ -212,7 +269,7 @@ const FOLDERS_CONFIG: FolderConfig[] = [
     folderName: '१०. कानुनी संगालो',
     shortLabel: '१०. कानुनी संगालो',
     themeColor: 'amber',
-    description: '१०.१. सुकुम्बासी समस्या समाधान आयोगका कार्यादेशहरू तथा १०.२.१., १०.२.३.–१०.२.७. (संगालो–५ तथा ७ देखि ११ सम्मका ६ स्वतन्त्र नापी निर्देशिका, डिजिटल SOP र हालसाविक परिपत्र संग्रह)।',
+    description: '१०.१. सुकुम्बासी समस्या समाधान आयोगका कार्यादेशहरू, १०.२. कानुनी सङ्गालो तथा गाउँब्लक निर्देशिका, १०.३. भूमि शब्दकोश (तेस्रो संशोधन २०७७) तथा १०.४. नेपाली बृहत् शब्दकोश (नेपाल प्रज्ञा-प्रतिष्ठानद्वारा प्रकाशित)।',
   },
   {
     id: 'folder-11',
@@ -232,6 +289,42 @@ const FOLDERS_CONFIG: FolderConfig[] = [
   },
 ];
 
+const ACTIVE_TAB_STORAGE_KEY = 'nepal_legal_active_tab_v1';
+const VALID_WORKSPACE_TABS = new Set<string>([
+  ...FOLDERS_CONFIG.map(f => f.id),
+  'folder-13',
+  'folder-14',
+  'all',
+  'md-sync',
+  'compare',
+  'upload',
+  'admin-folder',
+]);
+
+function getInitialWorkspaceTab(): string {
+  if (typeof window === 'undefined') return 'folder-1';
+  try {
+    const rawHash = (window.location.hash || '').replace(/^#/, '');
+    if (rawHash.startsWith('tab=')) {
+      const candidate = decodeURIComponent(rawHash.slice(4));
+      if (VALID_WORKSPACE_TABS.has(candidate)) {
+        return candidate;
+      }
+    }
+    const saved = window.sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
+    if (saved && VALID_WORKSPACE_TABS.has(saved)) {
+      return saved;
+    }
+  } catch {
+    // Ignore storage/hash read errors
+  }
+  return 'folder-1';
+}
+
+function isAbortError(err: any): boolean {
+  return err?.name === 'AbortError' || err?.message === 'Aborted';
+}
+
 export default function App() {
   const [baseRows, setBaseRows] = useState<LegalRow[]>([]);
   const baseDocuments: DocumentSummary[] = documentsSummaryData as DocumentSummary[];
@@ -247,7 +340,7 @@ export default function App() {
   const [autoMonitorOfficial, setAutoMonitorOfficial] = useState<boolean>(true);
   const [githubDiffs, setGithubDiffs] = useState<GitHubRepoPdfDiffItem[]>([]);
   const [githubRepoInfo, setGithubRepoInfo] = useState<{ repo: string; branch: string }>({
-    repo: 'sushilpandeysp2026-git/Dafa',
+    repo: 'sushilpandeysp2026-git/dafa',
     branch: 'main',
   });
   const [githubScanError, setGithubScanError] = useState<string>('');
@@ -350,37 +443,109 @@ export default function App() {
     [githubDiffs, approvedUploads, documents]
   );
 
-  const totalSectionCount = useMemo(() => {
+  const { totalSectionCount, totalScheduleCount } = useMemo(() => {
     if (allRows.length > 0) {
-      return allRows.filter(r => !isAnusuchiRow(r) && !!r.section_id).length;
+      let sections = 0;
+      let schedules = 0;
+      for (const r of allRows) {
+        if (isAnusuchiRow(r)) schedules++;
+        else if (r.section_id) sections++;
+      }
+      return { totalSectionCount: sections, totalScheduleCount: schedules };
     }
-    return documents.reduce((sum, d) => sum + (Number(d.totalSections) || 0), 0);
+    let sections = 0;
+    let schedules = 0;
+    for (const d of documents) {
+      sections += Number(d.totalSections) || 0;
+      schedules += Number(d.totalSchedules) || 0;
+    }
+    return { totalSectionCount: sections, totalScheduleCount: schedules };
   }, [allRows, documents]);
 
-  const totalScheduleCount = useMemo(() => {
-    if (allRows.length > 0) {
-      return allRows.filter(r => isAnusuchiRow(r)).length;
-    }
-    return documents.reduce((sum, d) => sum + (Number(d.totalSchedules) || 0), 0);
-  }, [allRows, documents]);
-
-  // Navigation tab state - serial order default 'folder-1'
-  const [activeTab, setActiveTab] = useState<string>('folder-1');
+  // Navigation tab state - restored from URL hash / sessionStorage so refreshes preserve active folder/view
+  const [activeTab, setActiveTab] = useState<string>(() => getInitialWorkspaceTab());
+  const [visualTab, setVisualTab] = useState<string>(() => getInitialWorkspaceTab());
   const switchTab = useCallback((tab: string) => {
+    setVisualTab(tab);
     startTransition(() => {
       setActiveTab(tab);
     });
+    try {
+      window.sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tab);
+      const curHash = (window.location.hash || '').toLowerCase();
+      if (curHash !== '#voice-mic' && curHash !== '#mic') {
+        const nextHash = `#tab=${encodeURIComponent(tab)}`;
+        if (window.location.hash !== nextHash) {
+          window.history.replaceState(null, '', nextHash);
+        }
+      }
+    } catch {
+      // Ignore storage/history limits
+    }
   }, []);
+  const folderStripRef = useRef<HTMLDivElement>(null);
+  const [folderScrollState, setFolderScrollState] = useState<{ canLeft: boolean; canRight: boolean }>({
+    canLeft: false,
+    canRight: false,
+  });
+  const updateFolderStripScroll = useCallback(() => {
+    const el = folderStripRef.current;
+    if (!el) return;
+    const canLeft = el.scrollLeft > 8;
+    const canRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 8;
+    setFolderScrollState(prev =>
+      prev.canLeft === canLeft && prev.canRight === canRight ? prev : { canLeft, canRight }
+    );
+  }, []);
+  const scrollFolderStripBy = useCallback((deltaX: number) => {
+    const el = folderStripRef.current;
+    if (!el) return;
+    triggerTapHaptic('tab', 20);
+    el.scrollBy({ left: deltaX, behavior: 'smooth' });
+  }, []);
+
+  // Unified global TTS ("Now Speaking...") state
+  const [activeSpeech, setActiveSpeech] = useState<ActiveSpeechState>({
+    isSpeaking: false,
+    label: '',
+  });
+  useEffect(() => {
+    return subscribeActiveSpeechState(setActiveSpeech);
+  }, []);
+
+  // Inline download toast confirmation
+  const [downloadToast, setDownloadToast] = useState<string>('');
+  const downloadToastTimerRef = useRef<number | null>(null);
+  const showDownloadToast = useCallback((msg: string) => {
+    if (downloadToastTimerRef.current) {
+      window.clearTimeout(downloadToastTimerRef.current);
+    }
+    setDownloadToast(msg);
+    triggerTapHaptic('confirm');
+    downloadToastTimerRef.current = window.setTimeout(() => {
+      setDownloadToast('');
+      downloadToastTimerRef.current = null;
+    }, 4500);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (downloadToastTimerRef.current) {
+        window.clearTimeout(downloadToastTimerRef.current);
+      }
+    };
+  }, []);
+
   const [compareInitialRow, setCompareInitialRow] = useState<LegalRow | null>(null);
 
   // Gemini PDF Summary state
   const [pdfSummaryOpen, setPdfSummaryOpen] = useState(false);
-  const [summaryDocPath, setSummaryDocPath] = useState('pdfs/१. नेपालको संबिधान र मुलुकी ऐन/१.१. नेपालको संबिधान (२०७२-०६-०३).pdf');
+  const [summaryDocPath, setSummaryDocPath] = useState('pdfs/१. नेपालको संबिधान र मुलुकी संहिता/१.१. नेपालको संविधान (दोस्रो संशोधन २०७७) २०७२, २०७७-०३-०४.pdf');
   const [summaryPage, setSummaryPage] = useState('');
 
   // MD + PDF Sync navigation context
-  const [mdSyncDoc, setMdSyncDoc] = useState<string>('१.१. नेपालको संबिधान (२०७२-०६-०३).pdf');
+  const [mdSyncDoc, setMdSyncDoc] = useState<string>('१.१. नेपालको संविधान (दोस्रो संशोधन २०७७) २०७२, २०७७-०३-०४.pdf');
   const [mdSyncPage, setMdSyncPage] = useState<string>('३');
+  const [mdSyncReturnTab, setMdSyncReturnTab] = useState<string>('folder-1');
 
   // Modal inspection state
   const [activeModalRow, setActiveModalRow] = useState<LegalRow | null>(null);
@@ -394,12 +559,22 @@ export default function App() {
   const [currentPdfPage, setCurrentPdfPage] = useState('1');
   const [currentPdfHighlight, setCurrentPdfHighlight] = useState('');
   const [livePdfPage, setLivePdfPage] = useState<number>(1);
-  const [voiceSearchTrigger, setVoiceSearchTrigger] = useState<{ text: string; seq: number } | null>(null);
+  const [voiceSearchTrigger] = useState<{ text: string; seq: number } | null>(null);
+  const [highlightedVoiceRow] = useState<{
+    row: LegalRow;
+    key: string;
+    seq: number;
+  } | null>(null);
   const [voiceTurnSeed, setVoiceTurnSeed] = useState<{
     id: string;
     userPrompt?: string;
     assistantReply?: string;
   } | null>(null);
+
+  // Silent background AI brain preload after initial page & PDFs settle (Option B: desktop fast connections only)
+  useEffect(() => {
+    return scheduleSilentAiPreload(12000);
+  }, []);
 
   // Pre-selected document filter when user clicks from Directory
   const [selectedDocFilter, setSelectedDocFilter] = useState<string>('all');
@@ -419,6 +594,8 @@ export default function App() {
   const [masterHubOpen, setMasterHubOpen] = useState<boolean>(false);
   const [privacyOpen, setPrivacyOpen] = useState<boolean>(false);
   const [termsOpen, setTermsOpen] = useState<boolean>(false);
+  const [reportToolsOpen, setReportToolsOpen] = useState<boolean>(false);
+  const [reportToolsSeed, setReportToolsSeed] = useState<LegalToolInitialSeed | null>(null);
   const [chatOpen, setChatOpen] = useState<boolean>(false);
   const [chatHasOpened, setChatHasOpened] = useState<boolean>(false);
   const [chatInitialTab, setChatInitialTab] = useState<'chat' | 'search'>('chat');
@@ -428,11 +605,18 @@ export default function App() {
     if (chatOpen) setChatHasOpened(true);
   }, [chatOpen]);
 
+  const handleOpenReportTools = useCallback((seed?: Omit<LegalToolInitialSeed, 'seq'>) => {
+    setReportToolsSeed(seed ? { ...seed, seq: Date.now() } : { tab: 'analyze', seq: Date.now() });
+    setReportToolsOpen(true);
+  }, []);
+
   const { notifyUiClose } = useAppBackNavigation({
     activeTab,
     onSwitchTab: switchTab,
     chatOpen,
     onCloseChat: () => setChatOpen(false),
+    reportToolsOpen,
+    onCloseReportTools: () => setReportToolsOpen(false),
     externalAiModalOpen,
     onCloseExternalAiModal: () => setExternalAiModalOpen(false),
     privacyOpen,
@@ -448,6 +632,63 @@ export default function App() {
     activeModalRow,
     onCloseModalRow: () => setActiveModalRow(null),
   });
+
+  // Global Escape key handler to close topmost open modal/drawer cleanly
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (activeModalRow) {
+        e.preventDefault();
+        setActiveModalRow(null);
+        notifyUiClose('row-modal');
+      } else if (pdfViewerOpen) {
+        e.preventDefault();
+        setPdfViewerOpen(false);
+        notifyUiClose('pdf-viewer');
+      } else if (pdfSummaryOpen) {
+        e.preventDefault();
+        setPdfSummaryOpen(false);
+        notifyUiClose('pdf-summary');
+      } else if (masterHubOpen) {
+        e.preventDefault();
+        setMasterHubOpen(false);
+        notifyUiClose('master-hub');
+      } else if (externalAiModalOpen) {
+        e.preventDefault();
+        setExternalAiModalOpen(false);
+        notifyUiClose('ext-ai');
+      } else if (reportToolsOpen) {
+        e.preventDefault();
+        setReportToolsOpen(false);
+        notifyUiClose('report-tools');
+      } else if (privacyOpen) {
+        e.preventDefault();
+        setPrivacyOpen(false);
+        notifyUiClose('privacy');
+      } else if (termsOpen) {
+        e.preventDefault();
+        setTermsOpen(false);
+        notifyUiClose('terms');
+      } else if (chatOpen) {
+        e.preventDefault();
+        setChatOpen(false);
+        notifyUiClose('chat');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeModalRow,
+    pdfViewerOpen,
+    pdfSummaryOpen,
+    masterHubOpen,
+    externalAiModalOpen,
+    reportToolsOpen,
+    privacyOpen,
+    termsOpen,
+    chatOpen,
+    notifyUiClose,
+  ]);
   const [repairedPdfs, setRepairedPdfs] = useState<StoredPdfSummaryRecord[]>([]);
   const [repairedDafas, setRepairedDafas] = useState<StoredDafaSummaryRecord[]>([]);
 
@@ -469,10 +710,20 @@ export default function App() {
   const [rawFirestorePdfSummaries, setRawFirestorePdfSummaries] = useState<StoredPdfSummaryRecord[]>([]);
   const [rawFirestoreDafaSummaries, setRawFirestoreDafaSummaries] = useState<StoredDafaSummaryRecord[]>([]);
   const [updafaInventory, setUpdafaInventory] = useState<PdfUpdafaInventoryRecord[]>([]);
+  const [sabdakoshEntries, setSabdakoshEntries] = useState<SabdakoshEntry[]>([]);
   const [scanningUpdafaInventory, setScanningUpdafaInventory] = useState<boolean>(false);
   const [syncingToFirestore, setSyncingToFirestore] = useState<boolean>(false);
   const [recoveringFromFirestore, setRecoveringFromFirestore] = useState<boolean>(false);
   const [firestoreSyncStatus, setFirestoreSyncStatus] = useState<string>('');
+  const [batchProgress, setBatchProgress] = useState<BatchProgressState | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const handleCancelBatchOperation = useCallback(() => {
+    if (batchAbortRef.current) {
+      batchAbortRef.current.abort();
+    }
+    triggerTapHaptic('button');
+    setFirestoreSyncStatus('प्रयोगकर्ताद्वारा चालु ब्याच प्रक्रिया रद्द गरिँदैछ...');
+  }, []);
 
   const rawMergedPdfSummaries = useMemo(
     () => mergePdfSummariesWithRepairs(rawFirestorePdfSummaries, repairedPdfs),
@@ -506,6 +757,41 @@ export default function App() {
     return map;
   }, [cachedDafaSummaries]);
 
+  const displayTableRows = useMemo(
+    () => overlayCleanHeadersOntoRows(allRows, cachedDafaMap),
+    [allRows, cachedDafaMap]
+  );
+
+  useEffect(() => {
+    if (allRows.length === 0) return;
+    let cancelled = false;
+    const win = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    let idleId: number | null = null;
+    let timerId: number | null = null;
+    const run = () => {
+      if (!cancelled) {
+        syncRowsWithSemanticBrain(allRows, cachedDafaMap, cachedPdfSummaries);
+      }
+    };
+    if (typeof win.requestIdleCallback === 'function') {
+      idleId = win.requestIdleCallback(run, { timeout: 600 });
+    } else {
+      timerId = window.setTimeout(run, 80);
+    }
+    return () => {
+      cancelled = true;
+      if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+        win.cancelIdleCallback(idleId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [allRows, cachedDafaMap, cachedPdfSummaries]);
+
   const summaryCoverage = useMemo(
     () =>
       computeSummaryCoverage(
@@ -520,30 +806,41 @@ export default function App() {
 
   const refreshMasterStore = useCallback(async (forceRefresh: boolean = false) => {
     try {
-      const pdfPromise = listAllCachedPdfSummaries({
-        forceRefresh,
-        onBackgroundUpdate: updatedPdfs => setRawFirestorePdfSummaries(updatedPdfs),
-      }).then(pdfs => {
+      const [pdfs, dafas, inventory, sabdakoshRes] = await Promise.all([
+        listAllCachedPdfSummaries({
+          forceRefresh,
+          onBackgroundUpdate: updatedPdfs =>
+            startTransition(() => setRawFirestorePdfSummaries(updatedPdfs)),
+        }),
+        listAllCachedDafaSummaries({
+          forceRefresh,
+          onBackgroundUpdate: updatedDafas =>
+            startTransition(() => setRawFirestoreDafaSummaries(updatedDafas)),
+        }),
+        listCachedUpdafaInventory({
+          forceRefresh,
+          onBackgroundUpdate: updatedInv =>
+            startTransition(() => setUpdafaInventory(updatedInv)),
+        }),
+        fetchSabdakoshFromTursoOrStatic({
+          forceRefresh,
+          onBackgroundUpdate: updatedEntries =>
+            startTransition(() => setSabdakoshEntries(updatedEntries)),
+        }),
+      ]);
+
+      startTransition(() => {
         setRawFirestorePdfSummaries(pdfs);
-        return pdfs;
-      });
-      const dafaPromise = listAllCachedDafaSummaries({
-        forceRefresh,
-        onBackgroundUpdate: updatedDafas => setRawFirestoreDafaSummaries(updatedDafas),
-      }).then(dafas => {
         setRawFirestoreDafaSummaries(dafas);
-        return dafas;
-      });
-      const invPromise = listCachedUpdafaInventory({
-        forceRefresh,
-        onBackgroundUpdate: updatedInv => setUpdafaInventory(updatedInv),
-      }).then(inventory => {
         setUpdafaInventory(inventory);
-        return inventory;
+        setSabdakoshEntries(sabdakoshRes.entries);
       });
 
-      const [pdfs, dafas] = await Promise.all([pdfPromise, dafaPromise, invPromise]);
-      return { pdfsCount: pdfs.length, dafasCount: dafas.length };
+      return {
+        pdfsCount: pdfs.length,
+        dafasCount: dafas.length,
+        sabdakoshCount: sabdakoshRes.entries.length,
+      };
     } catch {
       // Gracefully ignore offline/initial transient read failures
       return null;
@@ -553,38 +850,79 @@ export default function App() {
   const handleScanUpdafaInventory = useCallback(
     async (opts?: { includeOcrWithAi?: boolean; targetPdfPath?: string }) => {
       if (scanningUpdafaInventory) return null;
+      const controller = new AbortController();
+      batchAbortRef.current = controller;
       setScanningUpdafaInventory(true);
       setFirestoreSyncStatus(
         opts?.includeOcrWithAi
           ? 'सबै PDF र स्क्यान PDF हरूमा उपदफा संख्या (AI सहित) गणना गरिँदैछ...'
           : 'सबै PDF बाट वास्तविक उपदफा संख्या निकालिँदैछ...'
       );
+      if (!opts?.targetPdfPath) {
+        setBatchProgress({
+          active: true,
+          taskType: 'updafa-scan',
+          title: 'PDF उपदफा संख्या स्क्यान',
+          current: 0,
+          total: Math.max(1, documents.length),
+          itemLabel: 'PDF सूची तयार गरिँदै...',
+        });
+      }
       try {
-        const res = await triggerUpdafaInventoryScan(opts);
+        const res = await triggerUpdafaInventoryScan({
+          targetPdfPath: opts?.targetPdfPath,
+          documentsList: !opts?.targetPdfPath ? documents : undefined,
+          signal: controller.signal,
+          onProgress: msg => {
+            if (isMountedRef.current) setFirestoreSyncStatus(msg);
+          },
+          onProgressDetail: detail => {
+            if (isMountedRef.current) {
+              setBatchProgress({
+                active: true,
+                taskType: 'updafa-scan',
+                title: 'PDF उपदफा संख्या स्क्यान',
+                current: detail.current,
+                total: detail.total,
+                itemLabel: detail.label,
+              });
+            }
+          },
+        });
         setUpdafaInventory(res.records);
         setFirestoreSyncStatus(
           `उपदफा संख्या निकालियो ✅ कुल ${toDevaDigits(res.scannedDocsCount)} PDF मध्ये ${toDevaDigits(res.extractedTextDocsCount)} PDF बाट ${toDevaDigits(res.totalDetectedUpdafas)} उपदफा भेटिए${res.ocrNeededDocsCount > 0 ? ` (${toDevaDigits(res.ocrNeededDocsCount)} स्क्यान PDF बाँकी)` : ''}।`
         );
         return res;
       } catch (err: any) {
+        if (isAbortError(err)) {
+          setFirestoreSyncStatus('उपदफा संख्या स्क्यान प्रयोगकर्ताद्वारा रद्द गरियो।');
+          return null;
+        }
         setFirestoreSyncStatus(`उपदफा स्क्यान त्रुटि: ${err?.message || 'असफल भयो'}`);
         return null;
       } finally {
-        setScanningUpdafaInventory(false);
+        if (batchAbortRef.current === controller) {
+          batchAbortRef.current = null;
+        }
+        if (isMountedRef.current) {
+          setBatchProgress(null);
+          setScanningUpdafaInventory(false);
+        }
       }
     },
-    [scanningUpdafaInventory]
+    [scanningUpdafaInventory, documents]
   );
 
   const handleRecoverFromFirestore = useCallback(async () => {
     if (recoveringFromFirestore) return;
     setRecoveringFromFirestore(true);
-    setFirestoreSyncStatus('Turso + GitHub बाट सबै PDF र दफा सारांश रिकभर हुँदैछ...');
+    setFirestoreSyncStatus('Turso + GitHub बाट सबै PDF, दफा र शब्दकोश सारांश रिकभर हुँदैछ...');
     try {
       const res = await refreshMasterStore(true);
       if (res) {
         setFirestoreSyncStatus(
-          `Turso + GitHub बाट ${toDevaDigits(res.pdfsCount)} PDF सारांश र ${toDevaDigits(res.dafasCount)} दफा सारांश सफलतापूर्वक रिकभर गरियो!`
+          `Turso + GitHub बाट ${toDevaDigits(res.pdfsCount)} PDF सारांश, ${toDevaDigits(res.dafasCount)} दफा सारांश र ${toDevaDigits(res.sabdakoshCount)} शब्दकोश शब्द सफलतापूर्वक रिकभर गरियो!`
         );
       } else {
         setFirestoreSyncStatus('Turso + GitHub बाट सारांश रिकभर गर्न सकिएन — कृपया एकछिन पछि पुन: प्रयास गर्नुहोस्।');
@@ -864,61 +1202,102 @@ export default function App() {
 
   useEffect(() => {
     let active = true;
-    const unsub = onAuthStateChanged(auth, async user => {
+    const syncResolvedUser = async (user: User | null, autoOpenAdmin: boolean) => {
       if (!active) return;
-      setCurrentUser(user);
-      if (!user) {
-        clearClientAuthRole();
+      try {
+        setCurrentUser(user);
+        if (!user) {
+          clearClientAuthRole();
+        }
+        const role = user ? await fetchAuthRoleFromServer(user) : null;
+        const roleErr = user && !role ? getLastAuthRoleError() : '';
+        const authorized = Boolean(role?.isAdminOrOwner);
+        const ownerFlag = Boolean(role?.isOwner);
+        if (active) {
+          setIsOwner(ownerFlag);
+          setIsAdminOrOwner(authorized);
+          if (roleErr) {
+            setAuthErrorMessage(
+              `लगइन भयो (${user?.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
+            );
+          } else if (role) {
+            setAuthErrorMessage('');
+          }
+          if (role) {
+            setOwnerInfo({
+              ownerEmail: role.ownerEmail,
+              ownerUidConfigured: role.ownerUidConfigured,
+              ownerEmailHint: role.ownerEmailHint,
+              ownerSource: role.ownerSource,
+              githubRepo: role.githubRepo,
+              tursoConfigured: role.tursoConfigured,
+            });
+          } else {
+            setOwnerInfo({});
+          }
+          if (!authorized) {
+            setMasterHubOpen(false);
+            setOfficialMonitor(null);
+            setGithubDiffs([]);
+            knownPendingIdsRef.current = null;
+            knownOfficialIdsRef.current = null;
+            knownGithubIdsRef.current = null;
+            if (user) {
+              setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+              setVisualTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+            }
+          } else if (user) {
+            if (autoOpenAdmin) {
+              switchTab('admin-folder');
+            }
+            window.setTimeout(() => {
+              if (!active) return;
+              void checkOfficialSourcesNow(user, true);
+              void scanGithubNow(user, true);
+            }, 2500);
+          }
+          void refreshSubmissionsAndApproved(user, authorized);
+        }
+      } catch {
+        // Ignore transient network failures inside auth state hydration
       }
-      const role = user ? await fetchAuthRoleFromServer(user) : null;
-      const roleErr = user && !role ? getLastAuthRoleError() : '';
-      const authorized = Boolean(role?.isAdminOrOwner);
-      const ownerFlag = Boolean(role?.isOwner);
-      if (active) {
-        setIsOwner(ownerFlag);
-        setIsAdminOrOwner(authorized);
-        if (roleErr) {
-          setAuthErrorMessage(
-            `लगइन भयो (${user?.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
-          );
-        } else if (role) {
-          setAuthErrorMessage('');
-        }
-        if (role) {
-          setOwnerInfo({
-            ownerEmail: role.ownerEmail,
-            ownerUidConfigured: role.ownerUidConfigured,
-            ownerEmailHint: role.ownerEmailHint,
-            ownerSource: role.ownerSource,
-            githubRepo: role.githubRepo,
-            tursoConfigured: role.tursoConfigured,
-          });
-        } else {
-          setOwnerInfo({});
-        }
-        if (!authorized) {
-          setMasterHubOpen(false);
-          setOfficialMonitor(null);
-          setGithubDiffs([]);
-          knownPendingIdsRef.current = null;
-          knownOfficialIdsRef.current = null;
-          knownGithubIdsRef.current = null;
-          setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
-        } else if (user) {
-          void checkOfficialSourcesNow(user, true);
-          void scanGithubNow(user, true);
-        }
-        void refreshSubmissionsAndApproved(user, authorized);
-      }
+    };
+    const unsub = onAuthStateChanged(auth, async user => {
+      // Preserve an active in-memory direct Google OAuth session if Firebase emits null.
+      const effectiveUser = user || getActiveAuthUser();
+      await syncResolvedUser(effectiveUser, false);
     });
-    void getRedirectResult(auth)
+    const unsubDirectGoogle = subscribeActiveAuthUser(user => {
+      void syncResolvedUser(user, false);
+    });
+    const onGlobalAuthError = (ev: Event) => {
+      if (!active) return;
+      const msg = String((ev as CustomEvent<string>).detail || '').trim();
+      if (msg) {
+        setAuthErrorMessage(msg);
+      }
+    };
+    window.addEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
+    void consumePendingGoogleRedirectResult()
+      .then(redirectedUser => {
+        if (!active || !redirectedUser) return;
+        void syncResolvedUser(redirectedUser, true);
+      })
       .catch((err: any) => {
         if (!active) return;
         const code = String(err?.code || '');
         const host = typeof window !== 'undefined' ? window.location.hostname : '';
         if (code === 'auth/unauthorized-domain') {
           setAuthErrorMessage(
-            `यो डोमेन (${host}) Firebase Authorized Domains मा थपिएको छैन। Firebase Console → Authentication → Settings → Authorized domains मा "${host}" थप्नुहोस्।`
+            `यो डोमेन (${host}) Google Sign-In को Authorized Domains मा थपिएको छैन। Console मा "${host}" थप्नुहोस्।`
+          );
+        } else if (code === 'auth/missing-initial-state' || code === 'auth/no-auth-event') {
+          setAuthErrorMessage(
+            'मोबाइल ब्राउजरको स्टोरेज प्रतिबन्धले Redirect लगइन पूरा भएन। कृपया Pop-up अनुमति दिई पुनः Google Sign-In थिच्नुहोस्।'
+          );
+        } else if (code === 'auth/network-request-failed') {
+          setAuthErrorMessage(
+            'नेटवर्क ढिलो वा अवरुद्ध भएकोले Google Sign-In पूरा हुन सकेन। कृपया इन्टरनेट जडान जाँच गरी पुनः प्रयास गर्नुहोस्।'
           );
         } else if (code && code !== 'auth/popup-closed-by-user') {
           setAuthErrorMessage(
@@ -926,34 +1305,77 @@ export default function App() {
           );
         }
       });
+    const onShardsHydrated = (ev: Event) => {
+      if (!active) return;
+      const detail = (ev as CustomEvent<{
+        pdfSummaries?: StoredPdfSummaryRecord[];
+        dafaSummaries?: StoredDafaSummaryRecord[];
+      }>).detail;
+      if (!detail) return;
+      startTransition(() => {
+        if (Array.isArray(detail.pdfSummaries) && detail.pdfSummaries.length > 0) {
+          setRawFirestorePdfSummaries(detail.pdfSummaries);
+        }
+        if (Array.isArray(detail.dafaSummaries) && detail.dafaSummaries.length > 0) {
+          setRawFirestoreDafaSummaries(detail.dafaSummaries);
+        }
+      });
+    };
+    window.addEventListener('nepal_legal_shards_hydrated_v1', onShardsHydrated);
     void refreshMasterStore();
-    void refreshSubmissionsAndApproved(null, false);
+    const silentRestoreTimer = window.setTimeout(() => {
+      if (active) {
+        void attemptSilentGoogleSessionRestore()
+          .catch(() => null)
+          .finally(() => {
+            window.setTimeout(() => {
+              if (!active) return;
+              if (!getActiveAuthUser()) {
+                setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+                setVisualTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+              }
+            }, 1200);
+          });
+      }
+    }, 120);
+    const submissionsBootTimer = window.setTimeout(() => {
+      if (active) {
+        void refreshSubmissionsAndApproved(null, false);
+      }
+    }, 350);
     return () => {
       active = false;
+      window.clearTimeout(silentRestoreTimer);
+      window.clearTimeout(submissionsBootTimer);
       unsub();
+      unsubDirectGoogle();
+      window.removeEventListener(AUTH_ERROR_EVENT, onGlobalAuthError);
+      window.removeEventListener('nepal_legal_shards_hydrated_v1', onShardsHydrated);
     };
   }, [refreshMasterStore]);
 
-  // Turso server queue polling for Admin new PDF alerts (zero Firestore Listen streams)
+  // Calm server queue polling for Admin new PDF alerts (visible tabs only, zero Firestore Listen streams)
   useEffect(() => {
     if (!isAdminOrOwner || !currentUser) return;
 
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       void refreshSubmissionsAndApproved(currentUser, true);
-    }, 25000);
+    }, 120000);
 
     return () => {
       clearInterval(timer);
     };
   }, [isAdminOrOwner, currentUser, refreshSubmissionsAndApproved]);
 
-  // Periodic auto-monitor for official Nepal legal sources & GitHub repo diffs (every 3 minutes while Admin is active)
+  // Periodic auto-monitor for official Nepal legal sources & GitHub repo diffs (visible tabs only, every 5 minutes)
   useEffect(() => {
     if (!isAdminOrOwner || !currentUser || !autoMonitorOfficial) return;
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       void checkOfficialSourcesNow(currentUser, true);
       void scanGithubNow(currentUser, true);
-    }, 180000);
+    }, 300000);
     return () => clearInterval(timer);
   }, [isAdminOrOwner, currentUser, autoMonitorOfficial, checkOfficialSourcesNow, scanGithubNow]);
 
@@ -982,43 +1404,64 @@ export default function App() {
 
   const handleSignIn = useCallback(async (): Promise<User | null> => {
     setAuthErrorMessage('');
-    const signedUser = await signInWithGoogleUnified({
-      onError: setAuthErrorMessage,
-      projectId: firebaseConfig.projectId,
-    });
-    if (signedUser) {
-      const role = await fetchAuthRoleFromServer(signedUser);
-      const roleErr = !role ? getLastAuthRoleError() : '';
-      setIsOwner(Boolean(role?.isOwner));
-      setIsAdminOrOwner(Boolean(role?.isAdminOrOwner));
-      if (roleErr) {
-        setAuthErrorMessage(
-          `लगइन भयो (${signedUser.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
-        );
-      } else if (role) {
-        setOwnerInfo({
-          ownerEmail: role.ownerEmail,
-          ownerUidConfigured: role.ownerUidConfigured,
-          ownerEmailHint: role.ownerEmailHint,
-          ownerSource: role.ownerSource,
-          githubRepo: role.githubRepo,
-          tursoConfigured: role.tursoConfigured,
-        });
+    try {
+      const signedUser = await signInWithGoogleUnified({
+        onError: setAuthErrorMessage,
+        projectId: firebaseConfig.projectId,
+      });
+      if (signedUser) {
+        setCurrentUser(signedUser);
+        const role = await fetchAuthRoleFromServer(signedUser, true);
+        const roleErr = !role ? getLastAuthRoleError() : '';
+        const authorized = Boolean(role?.isAdminOrOwner);
+        setIsOwner(Boolean(role?.isOwner));
+        setIsAdminOrOwner(authorized);
+        if (roleErr) {
+          setAuthErrorMessage(
+            `लगइन भयो (${signedUser.email || 'प्रयोगकर्ता'}), तर एडमिन/ओनर जाँच असफल भयो: ${roleErr}`
+          );
+        } else if (role) {
+          setAuthErrorMessage('');
+          setOwnerInfo({
+            ownerEmail: role.ownerEmail,
+            ownerUidConfigured: role.ownerUidConfigured,
+            ownerEmailHint: role.ownerEmailHint,
+            ownerSource: role.ownerSource,
+            githubRepo: role.githubRepo,
+            tursoConfigured: role.tursoConfigured,
+          });
+        }
+        if (authorized) {
+          switchTab('admin-folder');
+          void checkOfficialSourcesNow(signedUser, true);
+          void scanGithubNow(signedUser, true);
+        }
+        void refreshSubmissionsAndApproved(signedUser, authorized);
       }
+      return signedUser;
+    } catch (err: any) {
+      setAuthErrorMessage(
+        err?.message || 'Google Sign-In गर्दा नेटवर्क वा प्रमाणीकरण त्रुटि भयो।'
+      );
+      return null;
     }
-    return signedUser;
-  }, []);
+  }, [checkOfficialSourcesNow, refreshSubmissionsAndApproved, scanGithubNow, switchTab]);
 
   const handleSignOut = useCallback(async (): Promise<void> => {
+    clearInMemoryGoogleSession(true);
     clearClientAuthRole();
+    setCurrentUser(null);
     setIsOwner(false);
     setIsAdminOrOwner(false);
     setOwnerInfo({});
-    await signOut(auth);
+    setMasterHubOpen(false);
+    setActiveTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+    setVisualTab(prev => (prev === 'admin-folder' ? 'folder-1' : prev));
+    await Promise.allSettled([clearServerAuthSessionCookie(), signOut(auth)]);
   }, []);
 
   const handleRefreshAuthRole = useCallback(async (): Promise<void> => {
-    const u = auth.currentUser;
+    const u = getActiveAuthUser();
     if (!u) return;
     const role = await fetchAuthRoleFromServer(u, true);
     const roleErr = !role ? getLastAuthRoleError() : '';
@@ -1040,8 +1483,11 @@ export default function App() {
         tursoConfigured: role.tursoConfigured,
       });
     }
+    if (authorized) {
+      switchTab('admin-folder');
+    }
     void refreshSubmissionsAndApproved(u, authorized);
-  }, []);
+  }, [refreshSubmissionsAndApproved, switchTab]);
 
   const pendingSubmissionsList = useMemo(
     () => submissions.filter(s => s.status === 'pending'),
@@ -1133,33 +1579,37 @@ export default function App() {
     async (item: GitHubRepoPdfDiffItem) => {
       if (!currentUser || !isAdminOrOwner) return;
       markGithubPdfDismissedInStorage(item.path, item.sha || 'ignored');
-      const idToken = await currentUser.getIdToken();
-      const { ok, data } = await safeFetchJson('/api/repo-pdfs/dismiss-github-diff', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          githubPath: item.path,
-          sha: item.sha,
-        }),
-      });
-      if (ok && data?.success) {
-        githubScanSeqRef.current++;
-        syncedGithubShaMapRef.current.set(item.path.normalize('NFC'), item.sha || '');
-        const cPath = canonicalDocPathKey(item.path);
-        const cFile = canonicalFilenameKey(item.filename || item.path);
-        setGithubDiffs(prev =>
-          prev.filter(
-            d =>
-              d.id !== item.id &&
-              canonicalDocPathKey(d.path) !== cPath &&
-              canonicalFilenameKey(d.filename || d.path) !== cFile
-          )
-        );
-        knownGithubIdsRef.current?.delete(item.id);
-        setLiveToastAlert(alert => (alert && alert.id === item.id ? null : alert));
+      try {
+        const idToken = await currentUser.getIdToken();
+        const { ok, data } = await safeFetchJson('/api/repo-pdfs/dismiss-github-diff', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            githubPath: item.path,
+            sha: item.sha,
+          }),
+        });
+        if (ok && data?.success) {
+          githubScanSeqRef.current++;
+          syncedGithubShaMapRef.current.set(item.path.normalize('NFC'), item.sha || '');
+          const cPath = canonicalDocPathKey(item.path);
+          const cFile = canonicalFilenameKey(item.filename || item.path);
+          setGithubDiffs(prev =>
+            prev.filter(
+              d =>
+                d.id !== item.id &&
+                canonicalDocPathKey(d.path) !== cPath &&
+                canonicalFilenameKey(d.filename || d.path) !== cFile
+            )
+          );
+          knownGithubIdsRef.current?.delete(item.id);
+          setLiveToastAlert(alert => (alert && alert.id === item.id ? null : alert));
+        }
+      } catch (err: any) {
+        setGithubScanError(err?.message || 'GitHub PDF खारेज गर्न नेटवर्क त्रुटि भयो।');
       }
     },
     [currentUser, isAdminOrOwner]
@@ -1172,46 +1622,52 @@ export default function App() {
       }
       // Eagerly mark in persistent storage so it disappears immediately
       markGithubPdfSyncedInStorage(item.path, item.sha || 'synced', item.filename);
-      const idToken = await currentUser.getIdToken();
-      const { ok, data } = await safeFetchJson('/api/repo-pdfs/sync-github', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          githubPath: item.path,
-          sha: item.sha,
-          size: item.size,
-          folderName: item.folderName,
-          subfolderName: item.subfolderName,
-          pdfName: item.filename,
-        }),
-      });
-      if (ok && data?.success && data?.approvedEntry) {
-        githubScanSeqRef.current++;
-        syncedGithubShaMapRef.current.set(item.path.normalize('NFC'), item.sha || '');
-        handleRepoDocAddedOrUpdated(data.approvedEntry as ApprovedRepoDocumentEntry);
-        const cPath = canonicalDocPathKey(item.path);
-        const cFile = canonicalFilenameKey(item.filename || item.path);
-        setGithubDiffs(prev =>
-          prev.filter(
-            d =>
-              d.id !== item.id &&
-              canonicalDocPathKey(d.path) !== cPath &&
-              canonicalFilenameKey(d.filename || d.path) !== cFile
-          )
-        );
-        knownGithubIdsRef.current?.delete(item.id);
-        setLiveToastAlert(alert => (alert && alert.id === item.id ? null : alert));
-        return {
-          ok: true,
-          message: String(data.messageNe || `“${item.filename}” सफलतापूर्वक पोर्टलमा जोडियो।`),
-        };
+      try {
+        const idToken = await currentUser.getIdToken();
+        const { ok, data } = await safeFetchJson('/api/repo-pdfs/sync-github', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            githubPath: item.path,
+            sha: item.sha,
+            size: item.size,
+            folderName: item.folderName,
+            subfolderName: item.subfolderName,
+            pdfName: item.filename,
+          }),
+        });
+        if (ok && data?.success && data?.approvedEntry) {
+          githubScanSeqRef.current++;
+          syncedGithubShaMapRef.current.set(item.path.normalize('NFC'), item.sha || '');
+          handleRepoDocAddedOrUpdated(data.approvedEntry as ApprovedRepoDocumentEntry);
+          const cPath = canonicalDocPathKey(item.path);
+          const cFile = canonicalFilenameKey(item.filename || item.path);
+          setGithubDiffs(prev =>
+            prev.filter(
+              d =>
+                d.id !== item.id &&
+                canonicalDocPathKey(d.path) !== cPath &&
+                canonicalFilenameKey(d.filename || d.path) !== cFile
+            )
+          );
+          knownGithubIdsRef.current?.delete(item.id);
+          setLiveToastAlert(alert => (alert && alert.id === item.id ? null : alert));
+          return {
+            ok: true,
+            message: String(data.messageNe || `“${item.filename}” सफलतापूर्वक पोर्टलमा जोडियो।`),
+          };
+        }
+        const errMsg = String(data?.error || 'GitHub PDF पोर्टलमा जोड्न सकिएन।');
+        setGithubScanError(errMsg);
+        return { ok: false, message: errMsg };
+      } catch (err: any) {
+        const errMsg = String(err?.message || 'GitHub PDF पोर्टलमा जोड्दा नेटवर्क त्रुटि भयो।');
+        setGithubScanError(errMsg);
+        return { ok: false, message: errMsg };
       }
-      const errMsg = String(data?.error || 'GitHub PDF पोर्टलमा जोड्न सकिएन।');
-      setGithubScanError(errMsg);
-      return { ok: false, message: errMsg };
     },
     [currentUser, isAdminOrOwner, handleRepoDocAddedOrUpdated]
   );
@@ -1224,65 +1680,118 @@ export default function App() {
       if (!Array.isArray(items) || items.length === 0) {
         return { ok: false, message: 'सिंक गर्न कुनै PDF बाँकी छैन।' };
       }
-      // Eagerly mark all in persistent storage
-      for (const item of items) {
-        markGithubPdfSyncedInStorage(item.path, item.sha || 'synced', item.filename);
-      }
-      const idToken = await currentUser.getIdToken();
-      const { ok, data } = await safeFetchJson('/api/repo-pdfs/sync-github', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({
-          items: items.map(item => ({
-            githubPath: item.path,
-            sha: item.sha,
-            size: item.size,
-            folderName: item.folderName,
-            subfolderName: item.subfolderName,
-            pdfName: item.filename,
-          })),
-        }),
+
+      const controller = new AbortController();
+      batchAbortRef.current = controller;
+      setBatchProgress({
+        active: true,
+        taskType: 'github-sync',
+        title: 'GitHub PDF सिंक',
+        current: 0,
+        total: items.length,
+        itemLabel: items[0]?.filename || 'प्रारम्भ गरिँदै...',
       });
-      if (ok && data?.success) {
-        githubScanSeqRef.current++;
-        const entries: ApprovedRepoDocumentEntry[] = Array.isArray(data.approvedEntries)
-          ? data.approvedEntries
-          : data.approvedEntry
-          ? [data.approvedEntry]
-          : [];
-        for (const ent of entries) {
-          handleRepoDocAddedOrUpdated(ent);
-          if (ent.path) {
-            syncedGithubShaMapRef.current.set(ent.path.normalize('NFC'), ent.githubSha || 'synced');
+
+      let syncedCount = 0;
+      try {
+        const idToken = await currentUser.getIdToken();
+        for (let idx = 0; idx < items.length; idx++) {
+          if (controller.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
           }
-        }
-        const syncedKeys = new Set(items.map(i => canonicalDocPathKey(i.path)));
-        const syncedFiles = new Set(items.map(i => canonicalFilenameKey(i.filename || i.path)));
-        setGithubDiffs(prev =>
-          prev.filter(
-            d =>
-              !syncedKeys.has(canonicalDocPathKey(d.path)) &&
-              !syncedFiles.has(canonicalFilenameKey(d.filename || d.path))
-          )
-        );
-        for (const item of items) {
+          const item = items[idx];
+          if (isMountedRef.current) {
+            setBatchProgress({
+              active: true,
+              taskType: 'github-sync',
+              title: 'GitHub PDF सिंक',
+              current: idx,
+              total: items.length,
+              itemLabel: item.filename || item.path,
+            });
+          }
+
+          markGithubPdfSyncedInStorage(item.path, item.sha || 'synced', item.filename);
+          const { ok, data } = await safeFetchJson('/api/repo-pdfs/sync-github', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${idToken}`,
+            },
+            body: JSON.stringify({
+              githubPath: item.path,
+              sha: item.sha,
+              size: item.size,
+              folderName: item.folderName,
+              subfolderName: item.subfolderName,
+              pdfName: item.filename,
+            }),
+            signal: controller.signal,
+          });
+
+          if (!ok || !data?.success) {
+            const errMsg = String(data?.error || `${item.filename} सिंक गर्दा त्रुटि भयो।`);
+            setGithubScanError(errMsg);
+            return { ok: false, message: errMsg };
+          }
+
+          githubScanSeqRef.current++;
+          syncedCount++;
+          const ent = (data.approvedEntry ||
+            (Array.isArray(data.approvedEntries) ? data.approvedEntries[0] : null)) as
+            | ApprovedRepoDocumentEntry
+            | null;
+          if (ent) {
+            handleRepoDocAddedOrUpdated(ent);
+            if (ent.path) {
+              syncedGithubShaMapRef.current.set(ent.path.normalize('NFC'), ent.githubSha || 'synced');
+            }
+          }
+          const cPath = canonicalDocPathKey(item.path);
+          const cFile = canonicalFilenameKey(item.filename || item.path);
+          setGithubDiffs(prev =>
+            prev.filter(
+              d =>
+                d.id !== item.id &&
+                canonicalDocPathKey(d.path) !== cPath &&
+                canonicalFilenameKey(d.filename || d.path) !== cFile
+            )
+          );
           knownGithubIdsRef.current?.delete(item.id);
+          if (isMountedRef.current) {
+            setBatchProgress({
+              active: true,
+              taskType: 'github-sync',
+              title: 'GitHub PDF सिंक',
+              current: idx + 1,
+              total: items.length,
+              itemLabel: item.filename || item.path,
+            });
+          }
         }
         setLiveToastAlert(null);
         return {
           ok: true,
-          message: String(
-            data.messageNe ||
-              `सबै ${toDevaDigits(items.length)} PDF हरू सफलतापूर्वक पोर्टलमा जोडिए!`
-          ),
+          message: `सबै ${toDevaDigits(syncedCount)} PDF हरू सफलतापूर्वक पोर्टलमा जोडिए!`,
         };
+      } catch (err: any) {
+        if (isAbortError(err)) {
+          return {
+            ok: false,
+            message: `${toDevaDigits(syncedCount)}/${toDevaDigits(items.length)} PDF सिंक पछि प्रयोगकर्ताद्वारा रद्द गरियो।`,
+          };
+        }
+        const errMsg = String(err?.message || 'सबै GitHub PDF हरू सिंक गर्दा नेटवर्क त्रुटि भयो।');
+        setGithubScanError(errMsg);
+        return { ok: false, message: errMsg };
+      } finally {
+        if (batchAbortRef.current === controller) {
+          batchAbortRef.current = null;
+        }
+        if (isMountedRef.current) {
+          setBatchProgress(null);
+        }
       }
-      const errMsg = String(data?.error || 'GitHub PDF हरू सिंक गर्दा त्रुटि भयो।');
-      setGithubScanError(errMsg);
-      return { ok: false, message: errMsg };
     },
     [currentUser, isAdminOrOwner, handleRepoDocAddedOrUpdated]
   );
@@ -1405,6 +1914,8 @@ export default function App() {
       return;
     }
 
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
     setSyncingToFirestore(true);
     setFirestoreSyncStatus(
       isOwner
@@ -1415,6 +1926,19 @@ export default function App() {
     try {
       const pdfsForTurso = isOwner ? mirroredForSync.pdfs : pending.pdfsToSync;
       const dafasForTurso = isOwner ? mirroredForSync.dafas : pending.dafasToSync;
+      const totalTursoItems =
+        pdfsForTurso.length + dafasForTurso.length + documents.length;
+      if (isMountedRef.current) {
+        setBatchProgress({
+          active: true,
+          taskType: 'turso-sync',
+          title: 'Turso + GitHub मास्टर सिंक',
+          current: 0,
+          total: Math.max(1, totalTursoItems),
+          itemLabel: 'डेटा प्याकेज तयार गरिँदै...',
+        });
+      }
+
       let savedPdfCount = 0;
       let savedDafaCount = 0;
       let savedMetadataCount = 0;
@@ -1437,9 +1961,22 @@ export default function App() {
             totalSchedules: Number(d.totalSchedules || 0),
             totalRows: Number(d.totalRows || 0),
           })),
+          signal: controller.signal,
           onProgress: msg => {
             if (isMountedRef.current) {
               setFirestoreSyncStatus(msg);
+            }
+          },
+          onProgressDetail: detail => {
+            if (isMountedRef.current) {
+              setBatchProgress({
+                active: true,
+                taskType: 'turso-sync',
+                title: 'Turso + GitHub मास्टर सिंक',
+                current: detail.current,
+                total: detail.total,
+                itemLabel: detail.label,
+              });
             }
           },
         });
@@ -1451,6 +1988,9 @@ export default function App() {
 
       let firestoreNote = '';
       if (isOwner) {
+        if (controller.signal.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
         try {
           if (isMountedRef.current) {
             setFirestoreSyncStatus('३. Owner-only Firestore ब्याकअप सिंक हुँदैछ...');
@@ -1464,6 +2004,19 @@ export default function App() {
           const docMap = new Map(documents.map(d => [d.path, d]));
           let fsPdfCount = 0;
           for (const pdfRec of pdfsToBackup) {
+            if (controller.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (isMountedRef.current) {
+              setBatchProgress({
+                active: true,
+                taskType: 'turso-sync',
+                title: 'Firestore ब्याकअप (PDF सारांश)',
+                current: fsPdfCount,
+                total: Math.max(1, pdfsToBackup.length),
+                itemLabel: pdfRec.pdfName || pdfRec.documentTitle || pdfRec.docId,
+              });
+            }
             await savePdfSummaryToFirestore({
               docId: pdfRec.docId,
               docInfo: docMap.get(pdfRec.pdfPath),
@@ -1487,6 +2040,19 @@ export default function App() {
           }
           let fsDafaCount = 0;
           if (dafasToBackup.length > 0) {
+            if (controller.signal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
+            if (isMountedRef.current) {
+              setBatchProgress({
+                active: true,
+                taskType: 'turso-sync',
+                title: 'Firestore ब्याकअप (दफा सारांश)',
+                current: 0,
+                total: dafasToBackup.length,
+                itemLabel: `${toDevaDigits(dafasToBackup.length)} दफा पठाइँदै...`,
+              });
+            }
             const dafaRes = await saveDafaSummariesBatchToFirestore(
               dafasToBackup.map(d => ({
                 docId: d.docId,
@@ -1512,6 +2078,7 @@ export default function App() {
           }
           firestoreNote = ` • Firestore ब्याकअप (${toDevaDigits(fsPdfCount)} PDF, ${toDevaDigits(fsDafaCount)} दफा/उपदफा) सिंक भयो ✅`;
         } catch (fsErr: any) {
+          if (isAbortError(fsErr)) throw fsErr;
           firestoreNote = ` • Firestore ब्याकअप आंशिक/सीमित (${fsErr?.message || 'quota/limit'})`;
         }
       }
@@ -1524,12 +2091,20 @@ export default function App() {
       }
     } catch (err: any) {
       if (isMountedRef.current) {
-        setFirestoreSyncStatus(
-          `सिंक गर्दा त्रुटि: ${err?.message || 'Turso मा लेख्न सकिएन'}`
-        );
+        if (isAbortError(err)) {
+          setFirestoreSyncStatus('Turso Transfer प्रयोगकर्ताद्वारा रद्द गरियो।');
+        } else {
+          setFirestoreSyncStatus(
+            `सिंक गर्दा त्रुटि: ${err?.message || 'Turso मा लेख्न सकिएन'}`
+          );
+        }
       }
     } finally {
+      if (batchAbortRef.current === controller) {
+        batchAbortRef.current = null;
+      }
       if (isMountedRef.current) {
+        setBatchProgress(null);
         setSyncingToFirestore(false);
       }
     }
@@ -1547,8 +2122,23 @@ export default function App() {
     refreshMasterStore,
   ]);
 
+  const warmPdfShardOnDemand = useCallback((pathOrName: string) => {
+    if (!pathOrName || pathOrName.startsWith('blob:')) return;
+    void ensurePdfDafaShardLoaded(pathOrName).then(shardItems => {
+      if (!shardItems || shardItems.length === 0) return;
+      startTransition(() => {
+        setRawFirestoreDafaSummaries(prev => {
+          const existing = new Set(prev.map(x => x.docId));
+          const fresh = shardItems.filter(x => x.docId && !existing.has(x.docId));
+          return fresh.length > 0 ? [...prev, ...fresh] : prev;
+        });
+      });
+    });
+  }, []);
+
   // Open 10-column Modal
   const handleOpenModal = (row: LegalRow, contextList?: LegalRow[]) => {
+    warmPdfShardOnDemand(row.pdf_path || row.pdf_name);
     const list = contextList || allRows;
     setActiveRowsContext(list);
     const idx = list.findIndex(
@@ -1561,21 +2151,26 @@ export default function App() {
   const handleNextModalRow = () => {
     if (modalRowIndex < activeRowsContext.length - 1) {
       const nextIdx = modalRowIndex + 1;
+      const nextRow = activeRowsContext[nextIdx];
+      warmPdfShardOnDemand(nextRow.pdf_path || nextRow.pdf_name);
       setModalRowIndex(nextIdx);
-      setActiveModalRow(activeRowsContext[nextIdx]);
+      setActiveModalRow(nextRow);
     }
   };
 
   const handlePrevModalRow = () => {
     if (modalRowIndex > 0) {
       const prevIdx = modalRowIndex - 1;
+      const prevRow = activeRowsContext[prevIdx];
+      warmPdfShardOnDemand(prevRow.pdf_path || prevRow.pdf_name);
       setModalRowIndex(prevIdx);
-      setActiveModalRow(activeRowsContext[prevIdx]);
+      setActiveModalRow(prevRow);
     }
   };
 
   // Open PDF viewer at page (with optional section heading highlight)
   const handleOpenPdf = (path: string, page: string, highlightText?: string) => {
+    warmPdfShardOnDemand(path);
     const doc = documents.find(d => d.path === path);
     setCurrentPdfPath(path);
     setCurrentPdfName(doc ? doc.filename : path.split('/').pop() || 'कागजात.pdf');
@@ -1615,12 +2210,16 @@ export default function App() {
 
   // Switch to All Docs table with specific doc filtered
   const handleSelectDocFromDirectory = (filename: string) => {
+    warmPdfShardOnDemand(filename);
     setSelectedDocFilter(filename);
     switchTab('all');
   };
 
   // Switch to MD + PDF Sync Dual View with a specific document
   const handleOpenInMdSync = (filename: string, page: string = '1') => {
+    if (activeTab !== 'md-sync') {
+      setMdSyncReturnTab(activeTab);
+    }
     setMdSyncDoc(filename);
     setMdSyncPage(page);
     switchTab('md-sync');
@@ -1634,6 +2233,7 @@ export default function App() {
 
   // Open Gemini PDF Summary modal
   const handleOpenPdfSummary = (docPath: string, page: string = '') => {
+    warmPdfShardOnDemand(docPath);
     setSummaryDocPath(docPath);
     setSummaryPage(page);
     setPdfSummaryOpen(true);
@@ -1654,104 +2254,186 @@ export default function App() {
     setChatOpen(true);
   }, []);
 
+  const [exportingFormat, setExportingFormat] = useState<'' | 'excel' | 'csv' | 'json'>('');
+
   // Exports (Owner/Admin only) — dynamically loaded to keep xlsx out of initial bundle
   const handleExportExcelAll = async (customRows?: LegalRow[]) => {
-    if (!isAdminOrOwner) return;
-    const { exportToExcel } = await import('./utils/exportUtils');
-    const target = customRows || allRows;
-    exportToExcel(target, 'Nepal_Legal_All_PDFs_10_Columns.xlsx');
+    if (!isAdminOrOwner || exportingFormat) return;
+    setExportingFormat('excel');
+    try {
+      const { exportToExcel } = await import('./utils/exportUtils');
+      const target = customRows || allRows;
+      exportToExcel(target, 'Nepal_Legal_All_PDFs_10_Columns.xlsx');
+      showDownloadToast(`${toDevaDigits(target.length)} रेकर्ड डाउनलोड भयो (Excel)`);
+    } finally {
+      setExportingFormat('');
+    }
   };
 
   const handleExportCsvAll = async (customRows?: LegalRow[]) => {
-    if (!isAdminOrOwner) return;
-    const { exportToCsv } = await import('./utils/exportUtils');
-    const target = customRows || allRows;
-    exportToCsv(target, 'Nepal_Legal_All_PDFs_10_Columns.csv');
+    if (!isAdminOrOwner || exportingFormat) return;
+    setExportingFormat('csv');
+    try {
+      const { exportToCsv } = await import('./utils/exportUtils');
+      const target = customRows || allRows;
+      exportToCsv(target, 'Nepal_Legal_All_PDFs_10_Columns.csv');
+      showDownloadToast(`${toDevaDigits(target.length)} रेकर्ड डाउनलोड भयो (CSV)`);
+    } finally {
+      setExportingFormat('');
+    }
   };
 
   const handleExportJsonAll = async () => {
-    if (!isAdminOrOwner) return;
-    const { exportToJson } = await import('./utils/exportUtils');
-    exportToJson(allRows, 'Nepal_Legal_All_PDFs_Data.json');
+    if (!isAdminOrOwner || exportingFormat) return;
+    setExportingFormat('json');
+    try {
+      const { exportToJson } = await import('./utils/exportUtils');
+      exportToJson(allRows, 'Nepal_Legal_All_PDFs_Data.json');
+      showDownloadToast(`${toDevaDigits(allRows.length)} रेकर्ड डाउनलोड भयो (JSON)`);
+    } finally {
+      setExportingFormat('');
+    }
   };
 
   // Active folder config if a folder tab is selected
   const activeFolderConfig = useMemo(() => {
     return FOLDERS_CONFIG.find(f => f.id === activeTab);
   }, [activeTab]);
-  const isFolderView = Boolean(activeFolderConfig) || activeTab === 'folder-13';
+  const isVisualFolderView = useMemo(() => {
+    return (
+      FOLDERS_CONFIG.some(f => f.id === visualTab) ||
+      visualTab === 'folder-13' ||
+      visualTab === 'folder-14'
+    );
+  }, [visualTab]);
+  const isTabTransitioning = visualTab !== activeTab;
 
-  const getVoiceActiveContext = useCallback((transcript?: string) => {
-    const mdDocObj = documents.find(d => d.filename === mdSyncDoc);
+  useEffect(() => {
+    if (!isVisualFolderView) return;
+    const rafId = window.requestAnimationFrame(() => {
+      updateFolderStripScroll();
+      const el = folderStripRef.current;
+      const activeBtn = el?.querySelector<HTMLElement>(`[data-folder-tab="${visualTab}"]`);
+      if (activeBtn) {
+        activeBtn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+      }
+    });
+    window.addEventListener('resize', updateFolderStripScroll);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', updateFolderStripScroll);
+    };
+  }, [isVisualFolderView, visualTab, updateFolderStripScroll]);
+
+  const getVoiceActiveContext = useCallback((transcript?: string, includeCloudHints = false) => {
+    const mdDocObj = mdSyncDoc ? documents.find(d => d.filename === mdSyncDoc) : undefined;
     const activeModalRec = activeModalRow
       ? findBestDafaRecordForRow(activeModalRow, cachedDafaMap) ||
         cachedDafaMap.get(buildDafaSummaryDocId(activeModalRow))
       : undefined;
     const activeRowSummary = activeModalRow && activeModalRec
-      ? [
-          activeModalRec.summaryNepali || '',
-          activeModalRec.updafaSummary || '',
-          ...(Array.isArray(activeModalRec.updafaItems)
-            ? activeModalRec.updafaItems.map(
-                u => `${u.label || ''} ${u.title || ''}: ${u.summaryNepali || ''}`
-              )
-            : []),
-          ...(Array.isArray(activeModalRec.keyObligations) && activeModalRec.keyObligations.length > 0
-            ? [`मुख्य बुँदा: ${activeModalRec.keyObligations.join('; ')}`]
-            : []),
-        ]
-          .filter(Boolean)
-          .join('\n')
+      ? buildSectionSpokenNepali({
+          pdfName: activeModalRow.pdf_name,
+          pdfPath: activeModalRow.pdf_path,
+          folderName: activeModalRow.folder_name,
+          recordType: activeModalRow.type,
+          sectionId: getDisplaySectionId(activeModalRow) || activeModalRow.section_id,
+          anusuchiId: activeModalRow.anusuchi_id,
+          titleName:
+            getDisplaySectionTitle(activeModalRow) ||
+            activeModalRow.title_name ||
+            activeModalRow.anusuchi_title,
+          isAnusuchi: isAnusuchiRow(activeModalRow),
+          summaryNepali: activeModalRec.summaryNepali,
+          updafaSummary: activeModalRec.updafaSummary,
+          updafaItems: activeModalRec.updafaItems,
+          keyObligations: activeModalRec.keyObligations,
+          includeDocNamePrefix: true,
+        })
       : '';
 
-    let matchedRowSnippets: string[] = [];
-    const cleanTranscript = (transcript || '').trim();
-    if (cleanTranscript) {
-      const prepared = prepareLegalQuery(cleanTranscript);
-      const scored: { row: LegalRow; score: number; rec?: StoredDafaSummaryRecord }[] = [];
-      for (const r of allRows) {
-        const rec =
-          findBestDafaRecordForRow(r, cachedDafaMap) ||
-          cachedDafaMap.get(buildDafaSummaryDocId(r));
-        if (!matchesPreparedLegalRow(r, prepared, rec)) continue;
-        const score = scorePreparedLegalRowMatch(r, prepared, rec);
-        scored.push({ row: r, score, rec });
-      }
-      scored.sort(
-        (a, b) => b.score - a.score || (a.row.order_index || 0) - (b.row.order_index || 0)
-      );
-      matchedRowSnippets = scored.slice(0, 6).map(({ row: r, rec }) => {
-        const isAnu = isAnusuchiRow(r);
-        const isConst = /संविधान|संबिधान|constitution/i.test(
-          `${r.pdf_name || ''} ${r.pdf_path || ''} ${r.folder_name || ''}`
+    const matchedRowSnippets: string[] = [];
+    let dedupAvailableDocs: Array<{
+      filename: string;
+      path: string;
+      folderId: string;
+      folderName: string;
+    }> = [];
+
+    if (includeCloudHints) {
+      const cleanTranscript = (transcript || '').trim();
+      if (cleanTranscript) {
+        const { docGroups } = groupPortalSearchMatchesByDocument(
+          cleanTranscript,
+          {
+            allRows,
+            documents,
+            cachedDafaMap,
+            cachedPdfSummaries,
+          },
+          6
         );
-        const secUnit = isConst ? 'धारा' : r.type || 'दफा';
-        const secId = isAnu ? r.anusuchi_id || 'अनुसूची' : `${secUnit} ${r.section_id || ''}`.trim();
-        const secTitle = (isAnu ? r.anusuchi_title || r.title_name : r.title_name || r.anusuchi_title || '').trim();
-        const secLabel = `${secId}${secTitle ? ` — ${secTitle}` : ''}`.trim();
-        const pg = r.title_page || r.anusuchi_print_page || '1';
-        const updafaLines = Array.isArray(rec?.updafaItems)
-          ? rec.updafaItems
-              .map(u => `${u.label || ''} ${u.title || ''}: ${u.summaryNepali || ''}`.trim())
-              .filter(Boolean)
-          : [];
-        const rawSum =
-          [
-            rec?.summaryNepali || '',
-            rec?.updafaSummary || '',
-            ...updafaLines,
-            ...(rec?.keyObligations || []),
-          ]
-            .filter(Boolean)
-            .join(' | ') ||
-          buildRowSummarySearchText(rec) ||
-          'शीर्षक विवरण उपलब्ध छ।';
-        const cleanDocName = r.pdf_name
-          .replace(/\.pdf$/i, '')
-          .replace(/[\s,]*\(?[12०-२][0-9०-९]{3}[-–/][0-9०-९]{1,2}[-–/][0-9०-९]{1,2}\)?/g, '')
-          .trim();
-        return `[${r.folder_name} -> ${cleanDocName}, पृ.${pg}] ${secLabel}: ${rawSum.replace(/\s+/g, ' ').trim().slice(0, 1400)}`;
-      });
+
+        for (const grp of docGroups.slice(0, 5)) {
+          for (const { row: r, rec } of grp.sections.slice(0, 2)) {
+            const isAnu = isAnusuchiRow(r);
+            const isConst = /संविधान|संबिधान|constitution/i.test(
+              `${r.pdf_name || ''} ${r.pdf_path || ''} ${r.folder_name || ''}`
+            );
+            const secUnit = isConst ? 'धारा' : r.type || 'दफा';
+            const secId = isAnu ? r.anusuchi_id || 'अनुसूची' : `${secUnit} ${r.section_id || ''}`.trim();
+            const secTitle = (
+              isAnu ? r.anusuchi_title || r.title_name : r.title_name || r.anusuchi_title || ''
+            ).trim();
+            const secLabel = `${secId}${secTitle ? ` — ${secTitle}` : ''}`.trim();
+            const pg = r.title_page || r.anusuchi_print_page || '1';
+            const updafaLines = Array.isArray(rec?.updafaItems)
+              ? rec.updafaItems
+                  .map(u => `${u.label || ''} ${u.title || ''}: ${u.summaryNepali || ''}`.trim())
+                  .filter(Boolean)
+              : [];
+            const rawSum =
+              [
+                rec?.summaryNepali || '',
+                updafaLines.length > 0 ? '' : rec?.updafaSummary || '',
+                ...updafaLines,
+                ...(rec?.keyObligations || []),
+              ]
+                .filter(Boolean)
+                .join(' | ') ||
+              buildRowSummarySearchText(rec) ||
+              'शीर्षक विवरण उपलब्ध छ।';
+            matchedRowSnippets.push(
+              `[${grp.folderName || r.folder_name} -> ${grp.cleanTitle}, पृ.${pg}] ${secLabel}: ${rawSum.replace(/\s+/g, ' ').trim().slice(0, 1200)}`
+            );
+          }
+        }
+      }
+
+      const primaryKeys = new Set<string>();
+      for (const d of documents) {
+        if (!isLinkingCompendiumFolder(d.folderId || d.folderName || d.path)) {
+          const k = canonicalDedupDocKey(d.filename || d.path);
+          if (k) primaryKeys.add(k);
+        }
+      }
+      const seenDocIndexKeys = new Set<string>();
+      dedupAvailableDocs = documents
+        .filter(d => {
+          const k = canonicalDedupDocKey(d.filename || d.path);
+          if (!k) return true;
+          const isLink = isLinkingCompendiumFolder(d.folderId || d.folderName || d.path);
+          if (isLink && primaryKeys.has(k)) return false;
+          if (seenDocIndexKeys.has(k)) return false;
+          seenDocIndexKeys.add(k);
+          return true;
+        })
+        .map(d => ({
+          filename: d.filename,
+          path: d.path,
+          folderId: d.folderId,
+          folderName: d.folderName,
+        }));
     }
 
     return {
@@ -1759,6 +2441,8 @@ export default function App() {
       activeFolderName:
         activeTab === 'folder-13'
           ? '१३. जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया'
+          : activeTab === 'folder-14'
+          ? '१४. हालसाविक गर्ने प्रक्रिया'
           : activeFolderConfig?.folderName || activeTab,
       pdfViewerOpen,
       pdfPath: pdfViewerOpen ? currentPdfPath : activeTab === 'md-sync' ? mdDocObj?.path || '' : '',
@@ -1771,12 +2455,7 @@ export default function App() {
       matchedRowSnippets,
       mdSyncDoc,
       mdSyncPage,
-      availableDocs: documents.map(d => ({
-        filename: d.filename,
-        path: d.path,
-        folderId: d.folderId,
-        folderName: d.folderName,
-      })),
+      availableDocs: dedupAvailableDocs,
     };
   }, [
     activeTab,
@@ -1791,11 +2470,12 @@ export default function App() {
     documents,
     allRows,
     cachedDafaMap,
+    cachedPdfSummaries,
   ]);
 
   const handleExecuteVoiceAction = useCallback(
     (payload: VoiceActionPayload) => {
-      const { action, params, matchedPdfPath, matchedPage } = payload;
+      const { action, params, matchedPdfPath, matchedPage, matchedRow } = payload;
 
       const resolveTargetDoc = () => {
         if (matchedPdfPath) {
@@ -1856,6 +2536,24 @@ export default function App() {
         return bestScore > 0 ? bestDoc : undefined;
       };
 
+      const resolveTargetRow = (targetDoc?: DocumentSummary): LegalRow | undefined => {
+        if (matchedRow) return matchedRow;
+        const targetPath = targetDoc?.path || matchedPdfPath || params?.pdfPath || '';
+        if (!targetPath) return undefined;
+        const docRows = allRows.filter(r => r.pdf_path === targetPath);
+        if (docRows.length === 0) return undefined;
+        const wantedPg = (matchedPage || params?.page || '').trim();
+        if (wantedPg) {
+          const byPage = docRows.find(
+            r =>
+              (r.title_page || '').trim() === wantedPg ||
+              (r.anusuchi_print_page || '').trim() === wantedPg
+          );
+          if (byPage) return byPage;
+        }
+        return docRows[0];
+      };
+
       if (action === 'close_viewer') {
         setPdfViewerOpen(false);
         setActiveModalRow(null);
@@ -1866,7 +2564,7 @@ export default function App() {
       if (action === 'open_folder') {
         setPdfViewerOpen(false);
         const tabCandidate = (params?.folderTabId || '').trim();
-        const validSpecial = ['all', 'md-sync', 'compare', 'upload', 'folder-13'];
+        const validSpecial = ['all', 'md-sync', 'compare', 'upload', 'folder-13', 'folder-14'];
         if (
           validSpecial.includes(tabCandidate) ||
           FOLDERS_CONFIG.some(f => f.id === tabCandidate)
@@ -1879,22 +2577,15 @@ export default function App() {
           switchTab('folder-13');
           return;
         }
+        if (fId === '१४' || fId === '१४.' || fId === '14') {
+          switchTab('folder-14');
+          return;
+        }
         const found = FOLDERS_CONFIG.find(
           f => f.folderId === fId || f.folderId === `${fId}.` || f.id === `folder-${fId}`
         );
         if (found) {
           switchTab(found.id);
-        }
-        return;
-      }
-
-      if (action === 'open_pdf' || action === 'read_pdf') {
-        const targetDoc = resolveTargetDoc();
-        if (targetDoc) {
-          const pg = matchedPage || params?.page || '1';
-          if (action === 'open_pdf' || !pdfViewerOpen || targetDoc.path !== currentPdfPath) {
-            handleOpenPdf(targetDoc.path, pg, params?.sectionQuery || '');
-          }
         }
         return;
       }
@@ -1908,27 +2599,52 @@ export default function App() {
         return;
       }
 
-      if (action === 'search_dafa') {
-        setPdfViewerOpen(false);
-        const searchQ = (
-          params?.sectionQuery ||
-          params?.pdfQuery ||
-          params?.question ||
-          ''
-        ).trim();
-        if (searchQ) {
-          setVoiceSearchTrigger({ text: searchQ, seq: Date.now() });
-          if (typeof window !== 'undefined') {
-            window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (
+        action === 'ask_question' ||
+        action === 'search_dafa' ||
+        action === 'explain_current'
+      ) {
+        // Voice Q&A and section lookup replies stay cleanly inside the Voice HUD Box
+        // without switching to or highlighting the 10-column master table.
+        return;
+      }
+
+      if (action === 'open_pdf' || action === 'read_pdf') {
+        const targetDoc = resolveTargetDoc();
+        const targetRow = resolveTargetRow(targetDoc);
+
+        if (targetRow) {
+          const isSchedule = isAnusuchiRow(targetRow);
+          const exactRowPage = isSchedule
+            ? targetRow.anusuchi_print_page || targetRow.title_page || matchedPage || '1'
+            : targetRow.title_page || targetRow.anusuchi_print_page || matchedPage || '1';
+          const highlightHint =
+            [getDisplaySectionId(targetRow), getDisplaySectionTitle(targetRow)]
+              .filter(Boolean)
+              .join(' ') ||
+            [targetRow.anusuchi_id, targetRow.anusuchi_title].filter(Boolean).join(' ') ||
+            params?.sectionQuery ||
+            '';
+
+          if (action !== 'read_pdf' || !pdfViewerOpen || targetRow.pdf_path !== currentPdfPath) {
+            handleOpenPdf(targetRow.pdf_path, exactRowPage, highlightHint);
+          }
+          return;
+        }
+
+        if (targetDoc) {
+          const pg = matchedPage || params?.page || '1';
+          if (action !== 'read_pdf' || !pdfViewerOpen || targetDoc.path !== currentPdfPath) {
+            handleOpenPdf(targetDoc.path, pg, params?.sectionQuery || '');
           }
         }
       }
     },
-    [documents, pdfViewerOpen, currentPdfPath, switchTab]
+    [documents, allRows, pdfViewerOpen, currentPdfPath, switchTab]
   );
 
   return (
-    <div className="min-h-screen bg-slate-100 flex flex-col font-sans">
+    <div className="min-h-screen bg-[#F5F2EB] text-[#1C1917] flex flex-col font-sans">
       {/* Top Navbar */}
       <Navbar
         totalRows={allRows.length}
@@ -1940,7 +2656,9 @@ export default function App() {
         onExportExcel={() => handleExportExcelAll()}
         onExportCsv={() => handleExportCsvAll()}
         onExportJson={handleExportJsonAll}
-        onOpenPdfSummary={() => handleOpenPdfSummary('pdfs/१. नेपालको संबिधान र मुलुकी ऐन/१.१. नेपालको संबिधान (२०७२-०६-०३).pdf')}
+        exportingFormat={exportingFormat}
+        onOpenPdfSummary={() => handleOpenPdfSummary('pdfs/१. नेपालको संबिधान र मुलुकी संहिता/१.१. नेपालको संविधान (दोस्रो संशोधन २०७७) २०७२, २०७७-०३-०४.pdf')}
+        onOpenReportTools={() => handleOpenReportTools({ tab: 'analyze' })}
         onOpenLegalChat={() => {
           setChatInitialTab('chat');
           setChatOpen(true);
@@ -2022,8 +2740,66 @@ export default function App() {
         </div>
       )}
 
+      {/* Global Unified "Now Speaking..." Stop Bar across Sabdakosh, Search Cards, Narrator & Voice */}
+      {activeSpeech.isSpeaking && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 max-w-[min(94vw,28rem)] w-auto rounded-full border border-indigo-400/70 bg-slate-900/95 backdrop-blur-md text-white px-3.5 py-2 shadow-2xl flex items-center gap-2.5 text-xs"
+        >
+          <span className="w-6 h-6 rounded-full bg-indigo-600 flex items-center justify-center shrink-0">
+            <Volume2 className="w-3.5 h-3.5 text-amber-300 animate-pulse" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300 block leading-none">
+              बोलिरहेको छ (Now Speaking)
+            </span>
+            <span className="font-semibold text-white truncate block max-w-[14rem] sm:max-w-[18rem] leading-tight mt-0.5">
+              {activeSpeech.label || 'कानुनी आवाज'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              triggerTapHaptic('button');
+              stopAllVoicePlayback();
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] shrink-0 cursor-pointer whitespace-nowrap transition-colors"
+            title="बोलिरहेको आवाज तुरुन्त रोक्नुहोस्"
+          >
+            <Square className="w-2.5 h-2.5 fill-current" />
+            <span>रोक्नुहोस्</span>
+          </button>
+        </div>
+      )}
+
+      {/* Inline Download Toast Confirmation */}
+      {downloadToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-20 sm:bottom-6 left-1/2 -translate-x-1/2 z-50 max-w-[min(92vw,26rem)] rounded-xl border border-emerald-400 bg-emerald-950/95 text-white px-4 py-2.5 shadow-2xl flex items-center gap-2.5 text-xs font-semibold"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span className="truncate">{downloadToast}</span>
+          <button
+            type="button"
+            onClick={() => setDownloadToast('')}
+            className="text-emerald-300 hover:text-white p-0.5 shrink-0 cursor-pointer"
+            aria-label="बन्द गर्नुहोस्"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Top Official Source & Educational Notice directly beneath Portal Name */}
       <LegalDisclaimerNotice variant="full" />
+
+      {/* Header Adsterra Banner below Top Navigation Bar */}
+      <div className="w-full max-w-[1440px] mx-auto px-3 sm:px-6 lg:px-8">
+        <AdsterraBanner slot="header" />
+      </div>
 
       {/* Main Container */}
       <main
@@ -2033,15 +2809,18 @@ export default function App() {
       >
         {/* Global Instant Dafa/Anusuchi-to-PDF Quick Finder */}
         <QuickFinderBar
+          isAdminOrOwner={isAdminOrOwner}
           allRows={allRows}
           documents={documents}
           cachedDafaMap={cachedDafaMap}
           cachedPdfSummaries={cachedPdfSummaries}
+          sabdakoshEntries={sabdakoshEntries}
           onOpenModal={handleOpenModal}
           onOpenPdf={handleOpenPdf}
           onOpenMdSync={handleOpenInMdSync}
           onOpenCompare={handleOpenCompare}
           onSummarizePdf={handleOpenPdfSummary}
+          onOpenReportTools={seed => handleOpenReportTools(seed)}
           externalVoiceQuery={voiceSearchTrigger}
           onSelectFolderById={fId => {
             const found = FOLDERS_CONFIG.find(f => f.folderId === fId);
@@ -2050,79 +2829,92 @@ export default function App() {
         />
 
         {/* Clean Top Workspace Switcher (4 Primary Views) */}
-        <div className="bg-white rounded-xl border border-slate-200 p-1.5 shadow-2xs flex flex-wrap sm:flex-nowrap gap-1">
+        <div className="bg-[#FFFEFA] rounded-xl border border-[#DDD6C9] p-1.5 shadow-[0_1px_2px_rgba(19,41,61,0.04)] flex flex-wrap sm:flex-nowrap gap-1">
           <button
+            type="button"
             onClick={() => {
-              if (!isFolderView) switchTab('folder-1');
+              if (!isVisualFolderView) switchTab('folder-1');
             }}
             className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-              isFolderView
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              isVisualFolderView
+                ? 'bg-[#13293D] text-[#FFFDF9] shadow-sm'
+                : 'text-stone-600 hover:text-[#13293D] hover:bg-[#EFEAE0]'
             }`}
           >
-            <BookOpen className="w-4 h-4" />
+            {isTabTransitioning && isVisualFolderView ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <BookOpen className="w-4 h-4" />
+            )}
             <span>फोल्डर संग्रह (१–१३)</span>
           </button>
 
           <button
+            type="button"
             onClick={() => switchTab('all')}
             className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-              activeTab === 'all'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              visualTab === 'all'
+                ? 'bg-[#13293D] text-[#FFFDF9] shadow-sm'
+                : 'text-stone-600 hover:text-[#13293D] hover:bg-[#EFEAE0]'
             }`}
           >
-            <Database className="w-4 h-4" />
+            {isTabTransitioning && visualTab === 'all' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Database className="w-4 h-4" />
+            )}
             <span>मास्टर तालिका</span>
           </button>
 
           <button
-            onClick={() => switchTab('md-sync')}
-            className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-              activeTab === 'md-sync'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-            }`}
-          >
-            <Columns className="w-4 h-4" />
-            <span>MD + PDF सिंक</span>
-          </button>
-
-          <button
+            type="button"
             onClick={() => switchTab('compare')}
             className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-              activeTab === 'compare'
-                ? 'bg-slate-900 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              visualTab === 'compare'
+                ? 'bg-[#13293D] text-[#FFFDF9] shadow-sm'
+                : 'text-stone-600 hover:text-[#13293D] hover:bg-[#EFEAE0]'
             }`}
           >
-            <GitCompare className="w-4 h-4" />
+            {isTabTransitioning && visualTab === 'compare' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <GitCompare className="w-4 h-4" />
+            )}
             <span>तुलना दृश्य</span>
           </button>
 
           <button
+            type="button"
             onClick={() => switchTab('upload')}
             className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-              activeTab === 'upload'
-                ? 'bg-indigo-600 text-white'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
+              visualTab === 'upload'
+                ? 'bg-[#8B1E2D] text-[#FFFDF9] shadow-sm'
+                : 'text-stone-600 hover:text-[#8B1E2D] hover:bg-[#F5EBEB]'
             }`}
           >
-            <FilePlus2 className="w-4 h-4" />
+            {isTabTransitioning && visualTab === 'upload' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <FilePlus2 className="w-4 h-4" />
+            )}
             <span>PDF थप्नुहोस्</span>
           </button>
 
           {isAdminOrOwner && (
             <button
+              type="button"
               onClick={() => switchTab('admin-folder')}
               className={`flex-1 flex items-center justify-center gap-2 py-2 px-3 rounded-lg font-semibold text-xs sm:text-sm transition-colors cursor-pointer ${
-                activeTab === 'admin-folder'
+                visualTab === 'admin-folder'
                   ? 'bg-amber-600 text-white'
                   : 'bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100'
               }`}
             >
-              <ShieldCheck className="w-4 h-4 shrink-0" />
+              {isTabTransitioning && visualTab === 'admin-folder' ? (
+                <Loader2 className="w-4 h-4 shrink-0 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 shrink-0" />
+              )}
               <span>एडमिन फोल्डर</span>
               {(pendingSubmissionsCount + newOfficialPdfsList.length + effectiveGithubDiffs.length) > 0 && (
                 <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold tabular-nums">
@@ -2133,70 +2925,134 @@ export default function App() {
           )}
         </div>
 
-        {/* Compact Folder Selector Strip (Visible in Folder View) */}
-        {isFolderView && (
-          <div className="bg-white rounded-xl border border-slate-200 p-2 shadow-2xs flex items-center gap-1.5 overflow-x-auto">
-            {FOLDERS_CONFIG.map(f => {
-              const isSelected = activeTab === f.id;
-              const fStat =
-                summaryCoverage.folderStatusByName.get(f.folderName) ||
-                summaryCoverage.folderStatusById.get(f.folderId);
-              const completeDocs = fStat?.completeDocs || 0;
-              const totalDocs = fStat?.totalDocs || 0;
-              const isDone = Boolean(fStat?.isFolderComplete);
-              const isPdfDone = Boolean(fStat?.isPdfFolderComplete);
-              const isDafaDone = Boolean(fStat?.isDafaFolderComplete);
-              const pendingUpdafasCount = fStat?.pendingUpdafas || 0;
-              return (
+        {/* Compact Folder Selector Strip with Scroll Fade Cues & Nudge Arrows (Visible in Folder View) */}
+        {isVisualFolderView && (
+          <div className="relative bg-[#FFFEFA] rounded-xl border border-[#DDD6C9] shadow-[0_1px_2px_rgba(19,41,61,0.04)] overflow-hidden">
+            {folderScrollState.canLeft && (
+              <div className="absolute inset-y-0 left-0 z-10 flex items-center bg-gradient-to-r from-[#FFFEFA] via-[#FFFEFA]/95 to-transparent pl-1.5 pr-4 pointer-events-none">
                 <button
-                  key={f.id}
-                  onClick={() => switchTab(f.id)}
-                  title={
-                    totalDocs > 0
-                      ? `${f.folderName}: PDF ${toDevaDigits(fStat?.pdfReadyDocs || 0)}/${toDevaDigits(totalDocs)}${isPdfDone ? ' ✅' : ''} · दफा ${toDevaDigits(fStat?.cleanDafas || 0)}/${toDevaDigits(fStat?.totalRows || 0)}${isDafaDone ? ' ✅' : ''} · उपदफा ${toDevaDigits(fStat?.cleanUpdafas || 0)}/${toDevaDigits(fStat?.totalRows || 0)} (बाँकी: ${toDevaDigits(pendingUpdafasCount)})`
-                      : f.folderName
-                  }
-                  className={`shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                    isSelected
-                      ? 'bg-slate-900 text-white'
-                      : isDone
-                      ? 'bg-emerald-50 text-emerald-900 hover:bg-emerald-100 border border-emerald-200'
-                      : isPdfDone || isDafaDone
-                      ? 'bg-emerald-50/40 text-slate-800 hover:bg-emerald-50 border border-emerald-200/70'
-                      : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                  }`}
+                  type="button"
+                  aria-label="अघिल्ला फोल्डरहरू हेर्नुहोस्"
+                  onClick={() => scrollFolderStripBy(-220)}
+                  className="pointer-events-auto w-7 h-7 rounded-full bg-[#FFFEFA] border border-[#CEC5B6] shadow-sm hover:bg-[#EFEAE0] text-[#13293D] flex items-center justify-center cursor-pointer transition-transform active:scale-95"
                 >
-                  {(isDone || isPdfDone || isDafaDone) && (
-                    <CheckCircle2
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        isSelected
-                          ? 'text-emerald-400'
-                          : isDone
-                          ? 'text-emerald-600'
-                          : 'text-emerald-500'
-                      }`}
-                    />
-                  )}
-                  <span>{f.shortLabel}</span>
+                  <ChevronLeft className="w-4 h-4" />
                 </button>
-              );
-            })}
-            <button
-              onClick={() => switchTab('folder-13')}
-              title="जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया — ४ कार्यप्रवाह, कानुन नबाझिने नियम र अनुसूची-११ चेकलिस्ट"
-              className={`shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                activeTab === 'folder-13'
-                  ? 'bg-slate-900 text-white'
-                  : 'bg-amber-50 text-amber-950 hover:bg-amber-100 border border-amber-200'
-              }`}
+              </div>
+            )}
+
+            <div
+              ref={folderStripRef}
+              onScroll={updateFolderStripScroll}
+              className="p-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar scroll-smooth"
             >
-              <CheckCircle2
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  activeTab === 'folder-13' ? 'text-amber-300' : 'text-amber-700'
+              {FOLDERS_CONFIG.map(f => {
+                const isSelected = visualTab === f.id;
+                const fStat =
+                  summaryCoverage.folderStatusByName.get(f.folderName) ||
+                  summaryCoverage.folderStatusById.get(f.folderId);
+                const totalDocs = fStat?.totalDocs || 0;
+                const isDone = Boolean(fStat?.isFolderComplete);
+                const isPdfDone = Boolean(fStat?.isPdfFolderComplete);
+                const isDafaDone = Boolean(fStat?.isDafaFolderComplete);
+                const pendingUpdafasCount = fStat?.pendingUpdafas || 0;
+                return (
+                  <button
+                    type="button"
+                    key={f.id}
+                    data-folder-tab={f.id}
+                    onClick={() => switchTab(f.id)}
+                    title={
+                      totalDocs > 0
+                        ? `${f.folderName}: PDF ${toDevaDigits(fStat?.pdfReadyDocs || 0)}/${toDevaDigits(totalDocs)}${isPdfDone ? ' ✅' : ''} · दफा ${toDevaDigits(fStat?.cleanDafas || 0)}/${toDevaDigits(fStat?.totalRows || 0)}${isDafaDone ? ' ✅' : ''} · उपदफा ${toDevaDigits(fStat?.cleanUpdafas || 0)}/${toDevaDigits(fStat?.totalRows || 0)} (बाँकी: ${toDevaDigits(pendingUpdafasCount)})`
+                        : f.folderName
+                    }
+                    className={`shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                      isSelected
+                        ? 'bg-[#13293D] text-[#FFFDF9] shadow-xs'
+                        : isDone
+                        ? 'bg-emerald-50/90 text-emerald-900 hover:bg-emerald-100 border border-emerald-200/90'
+                        : isPdfDone || isDafaDone
+                        ? 'bg-emerald-50/40 text-stone-800 hover:bg-emerald-50 border border-emerald-200/70'
+                        : 'text-stone-700 hover:text-[#13293D] hover:bg-[#EFEAE0]'
+                    }`}
+                  >
+                    {isSelected && isTabTransitioning ? (
+                      <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-amber-300" />
+                    ) : (isDone || isPdfDone || isDafaDone) && (
+                      <CheckCircle2
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          isSelected
+                            ? 'text-emerald-400'
+                            : isDone
+                            ? 'text-emerald-600'
+                            : 'text-emerald-500'
+                        }`}
+                      />
+                    )}
+                    <span>{f.shortLabel}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                data-folder-tab="folder-13"
+                onClick={() => switchTab('folder-13')}
+                title="जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया — ४ कार्यप्रवाह, कानुन नबाझिने नियम र अनुसूची-११ चेकलिस्ट"
+                className={`shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  visualTab === 'folder-13'
+                    ? 'bg-[#13293D] text-[#FFFDF9] shadow-xs'
+                    : 'bg-amber-50/90 text-amber-950 hover:bg-amber-100 border border-amber-200/90'
                 }`}
-              />
-              <span>१३. जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया</span>
-            </button>
+              >
+                {visualTab === 'folder-13' && isTabTransitioning ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-amber-300" />
+                ) : (
+                  <CheckCircle2
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      visualTab === 'folder-13' ? 'text-amber-300' : 'text-amber-700'
+                    }`}
+                  />
+                )}
+                <span>१३. जिल्ला समिति पुर्जा बाँड्ने प्रक्रिया</span>
+              </button>
+              <button
+                type="button"
+                data-folder-tab="folder-14"
+                onClick={() => switchTab('folder-14')}
+                title="हालसाविक गर्ने प्रक्रिया — अमिन/सर्भेक्षक गाइड, निवेदन ढाँचा (अनुसूची-५६/५५/४६), भिडान तालिका र ऐन-नियम सुरक्षा"
+                className={`shrink-0 inline-flex items-center gap-1.5 py-1.5 px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                  visualTab === 'folder-14'
+                    ? 'bg-[#13293D] text-[#FFFDF9] shadow-xs'
+                    : 'bg-cyan-50/90 text-cyan-950 hover:bg-cyan-100 border border-cyan-200/90'
+                }`}
+              >
+                {visualTab === 'folder-14' && isTabTransitioning ? (
+                  <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin text-cyan-300" />
+                ) : (
+                  <CheckCircle2
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      visualTab === 'folder-14' ? 'text-cyan-300' : 'text-cyan-700'
+                    }`}
+                  />
+                )}
+                <span>१४. हालसाविक गर्ने प्रक्रिया</span>
+              </button>
+            </div>
+
+            {folderScrollState.canRight && (
+              <div className="absolute inset-y-0 right-0 z-10 flex items-center bg-gradient-to-l from-white via-white/95 to-transparent pr-1.5 pl-5 pointer-events-none">
+                <button
+                  type="button"
+                  aria-label="थप फोल्डरहरू (५–१४) हेर्नुहोस्"
+                  onClick={() => scrollFolderStripBy(220)}
+                  className="pointer-events-auto inline-flex items-center gap-0.5 px-2 h-7 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold shadow-sm cursor-pointer transition-transform active:scale-95"
+                >
+                  <span className="hidden sm:inline">थप</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -2209,9 +3065,6 @@ export default function App() {
           }
         >
           <div className="flex-1 min-w-0 space-y-4">
-            {/* Ad Slot #1: Top Horizontal Leaderboard (728x90 / 320x100) */}
-            <AdSlot slotId="top-leaderboard" />
-
             {/* Unified Folder Window: Consistently Renders ANY Selected Folder with Identical Interface & Master Table */}
         {activeFolderConfig && (
           <UnifiedFolderView
@@ -2220,10 +3073,11 @@ export default function App() {
             folderName={activeFolderConfig.folderName}
             themeColor={activeFolderConfig.themeColor}
             description={activeFolderConfig.description}
-            allRows={allRows}
+            allRows={displayTableRows}
             documents={documents}
             cachedDafaMap={cachedDafaMap}
             cachedPdfSummaries={cachedPdfSummaries}
+            sabdakoshEntries={sabdakoshEntries}
             docStatusByPath={summaryCoverage.docStatusByPath}
             folderStatus={
               summaryCoverage.folderStatusByName.get(activeFolderConfig.folderName) ||
@@ -2235,6 +3089,7 @@ export default function App() {
             onOpenCompare={handleOpenCompare}
             onSummarizePdf={handleOpenPdfSummary}
             onOpenPurjaPrakriya={() => switchTab('folder-13')}
+            onOpenHalsabikPrakriya={() => switchTab('folder-14')}
             isAdminOrOwner={isAdminOrOwner}
             onOpenExternalAiModal={handleOpenExternalAiModal}
           />
@@ -2242,91 +3097,144 @@ export default function App() {
 
         {/* Folder 13: District Committee Lalpurja Distribution Guided Workflow */}
         {activeTab === 'folder-13' && (
-          <Suspense fallback={<LazyViewFallback />}>
-            <JillaSamitiPurjaPrakriyaView
-              allRows={allRows}
-              documents={documents}
-              cachedDafaMap={cachedDafaMap}
-              onOpenPdf={handleOpenPdf}
-              onOpenMdSync={handleOpenInMdSync}
-              onOpenModal={handleOpenModal}
-              onJumpToFolder={folderId => switchTab(folderId)}
-            />
-          </Suspense>
+          <ErrorBoundary sectionLabel="पुर्जा बाँड्ने प्रक्रिया" onReset={() => switchTab('folder-1')}>
+            <Suspense fallback={<LazyViewFallback />}>
+              <JillaSamitiPurjaPrakriyaView
+                allRows={allRows}
+                documents={documents}
+                cachedDafaMap={cachedDafaMap}
+                onOpenPdf={handleOpenPdf}
+                onOpenMdSync={handleOpenInMdSync}
+                onOpenModal={handleOpenModal}
+                onJumpToFolder={folderId => switchTab(folderId)}
+                isAdminOrOwner={isAdminOrOwner}
+              />
+            </Suspense>
+          </ErrorBoundary>
+        )}
+
+        {/* Folder 14: Amin / Surveyor Halsabik Guided Workflow */}
+        {activeTab === 'folder-14' && (
+          <ErrorBoundary sectionLabel="हालसाविक प्रक्रिया" onReset={() => switchTab('folder-1')}>
+            <Suspense fallback={<LazyViewFallback />}>
+              <HalsabikPrakriyaView
+                allRows={allRows}
+                documents={documents}
+                cachedDafaMap={cachedDafaMap}
+                onOpenPdf={handleOpenPdf}
+                onOpenMdSync={handleOpenInMdSync}
+                onOpenModal={handleOpenModal}
+                onJumpToFolder={folderId => switchTab(folderId)}
+                isAdminOrOwner={isAdminOrOwner}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
         {/* Master 10-Column Table across ALL Folders */}
         {activeTab === 'all' && (
-          <Suspense fallback={<LazyViewFallback />}>
-            <TenColumnTable
-              rows={allRows}
-              documents={documents}
-              cachedDafaMap={cachedDafaMap}
-              isAdminOrOwner={isAdminOrOwner}
-              onOpenModal={r => handleOpenModal(r, allRows)}
-              onOpenPdf={handleOpenPdf}
-              onOpenMdSync={handleOpenInMdSync}
-              onSummarizePdf={handleOpenPdfSummary}
-              selectedDocFilter={selectedDocFilter}
-              onClearDocFilter={() => setSelectedDocFilter('all')}
-              onExportExcel={filtered => void handleExportExcelAll(filtered)}
-              onExportCsv={filtered => void handleExportCsvAll(filtered)}
-            />
-          </Suspense>
+          <ErrorBoundary sectionLabel="मास्टर तालिका" onReset={() => switchTab('folder-1')}>
+            <Suspense fallback={<LazyViewFallback />}>
+              <TenColumnTable
+                rows={displayTableRows}
+                documents={documents}
+                cachedDafaMap={cachedDafaMap}
+                isAdminOrOwner={isAdminOrOwner}
+                onOpenModal={r => handleOpenModal(r, displayTableRows)}
+                onOpenPdf={handleOpenPdf}
+                onOpenMdSync={handleOpenInMdSync}
+                onSummarizePdf={handleOpenPdfSummary}
+                selectedDocFilter={selectedDocFilter}
+                onClearDocFilter={() => setSelectedDocFilter('all')}
+                onExportExcel={filtered => void handleExportExcelAll(filtered)}
+                onExportCsv={filtered => void handleExportCsvAll(filtered)}
+                highlightedRowKey={highlightedVoiceRow?.key || ''}
+                highlightedRowSeq={highlightedVoiceRow?.seq || 0}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
-        {/* Markdown Reader & Synchronized PDF Dual View */}
+        {/* Markdown Reader & Synchronized PDF Dual View (launched inline from folder/table/row) */}
         {activeTab === 'md-sync' && (
-          <Suspense fallback={<LazyViewFallback />}>
-            <MarkdownPdfSyncView
-              documents={documents}
-              allRows={allRows}
-              initialDocFilename={mdSyncDoc}
-              initialPage={mdSyncPage}
-              suspended={pdfViewerOpen}
-              isAdminOrOwner={isAdminOrOwner}
-              cachedDafaMap={cachedDafaMap}
-              onOpen10ColumnTable={handleSelectDocFromDirectory}
-            />
-          </Suspense>
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => switchTab(mdSyncReturnTab || 'folder-1')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 text-xs font-bold shadow-2xs cursor-pointer"
+              >
+                <span>
+                  {mdSyncReturnTab === 'all' ? '← मास्टर तालिकामा फर्कनुहोस्' : '← फोल्डरमा फर्कनुहोस्'}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => switchTab('all')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                <span>मास्टर तालिका</span>
+              </button>
+            </div>
+            <ErrorBoundary sectionLabel="MD + PDF सिंक" onReset={() => switchTab('folder-1')}>
+              <Suspense fallback={<LazyViewFallback />}>
+                <MarkdownPdfSyncView
+                  documents={documents}
+                  allRows={allRows}
+                  initialDocFilename={mdSyncDoc}
+                  initialPage={mdSyncPage}
+                  suspended={pdfViewerOpen}
+                  isAdminOrOwner={isAdminOrOwner}
+                  cachedDafaMap={cachedDafaMap}
+                  onOpen10ColumnTable={handleSelectDocFromDirectory}
+                />
+              </Suspense>
+            </ErrorBoundary>
+          </div>
         )}
 
         {/* Side-by-Side Compare View */}
         {activeTab === 'compare' && (
-          <Suspense fallback={<LazyViewFallback />}>
-            <CompareView
-              documents={documents}
-              allRows={allRows}
-              cachedDafaMap={cachedDafaMap}
-              initialLeftRow={compareInitialRow}
-              onOpenPdf={handleOpenPdf}
-              onOpenModal={handleOpenModal}
-            />
-          </Suspense>
+          <ErrorBoundary sectionLabel="तुलना दृश्य" onReset={() => switchTab('folder-1')}>
+            <Suspense fallback={<LazyViewFallback />}>
+              <CompareView
+                isAdminOrOwner={isAdminOrOwner}
+                documents={documents}
+                allRows={allRows}
+                cachedDafaMap={cachedDafaMap}
+                initialLeftRow={compareInitialRow}
+                onOpenPdf={handleOpenPdf}
+                onOpenModal={handleOpenModal}
+              />
+            </Suspense>
+          </ErrorBoundary>
         )}
 
             {/* PDF Upload Tab (Replaces Directory) */}
             {activeTab === 'upload' && (
-              <Suspense fallback={<LazyViewFallback />}>
-                <PdfUploadView
-                  folders={FOLDERS_CONFIG}
-                  documents={documents}
-                  currentUser={currentUser}
-                  onSignIn={handleSignIn}
-                  submissions={submissions}
-                  onSubmissionCreated={handleSubmissionCreated}
-                  onPreviewStagedPdf={(stagingId, pdfName) =>
-                    void handlePreviewStagedPdf(stagingId, pdfName)
-                  }
-                  onOpenApprovedPdf={pdfPath => handleOpenPdf(pdfPath, '1')}
-                />
-              </Suspense>
+              <ErrorBoundary sectionLabel="PDF थप्नुहोस्" onReset={() => switchTab('folder-1')}>
+                <Suspense fallback={<LazyViewFallback />}>
+                  <PdfUploadView
+                    folders={FOLDERS_CONFIG}
+                    documents={documents}
+                    currentUser={currentUser}
+                    onSignIn={handleSignIn}
+                    submissions={submissions}
+                    onSubmissionCreated={handleSubmissionCreated}
+                    onPreviewStagedPdf={(stagingId, pdfName) =>
+                      void handlePreviewStagedPdf(stagingId, pdfName)
+                    }
+                    onOpenApprovedPdf={pdfPath => handleOpenPdf(pdfPath, '1')}
+                  />
+                </Suspense>
+              </ErrorBoundary>
             )}
 
             {/* Dedicated Owner/Admin Folder Window (मास्टर स्टोर, नयाँ संस्करण, नयाँ थप PDF) */}
             {activeTab === 'admin-folder' && isAdminOrOwner && currentUser && (
-              <Suspense fallback={<LazyViewFallback />}>
-                <AdminFolderView
+              <ErrorBoundary sectionLabel="एडमिन फोल्डर" onReset={() => switchTab('folder-1')}>
+                <Suspense fallback={<LazyViewFallback />}>
+                  <AdminFolderView
                   currentUser={currentUser}
                   folders={FOLDERS_CONFIG}
                   documents={documents}
@@ -2387,21 +3295,26 @@ export default function App() {
                   }}
                   onScanUpdafaInventory={handleScanUpdafaInventory}
                   scanningUpdafaInventory={scanningUpdafaInventory}
+                  batchProgress={batchProgress}
+                  onCancelBatchOperation={handleCancelBatchOperation}
+                  sabdakoshEntries={sabdakoshEntries}
+                  onRefreshSabdakosh={async (force = true) => {
+                    await refreshMasterStore(force);
+                  }}
+                  allRows={allRows}
+                  cachedDafaMap={cachedDafaMap}
+                  cachedPdfSummaries={cachedPdfSummaries}
                 />
-              </Suspense>
+                </Suspense>
+              </ErrorBoundary>
             )}
 
-            {/* Ad Slots #3 & #4: Balanced Bottom Rectangles (336x280 / 300x250) above Footer */}
-            <div className="pt-2 grid grid-cols-1 md:grid-cols-2 gap-4 max-w-3xl mx-auto">
-              <AdSlot slotId="bottom-rect-primary" />
-              <AdSlot slotId="bottom-rect-secondary" />
-            </div>
           </div>
 
-          {/* Ad Slot #5: Sticky Right Sidebar (300x600) on >=1360px Desktop (hidden in dual-pane views) */}
+          {/* Sticky Right Sidebar (160x600) on >=1360px Desktop (hidden in dual-pane views) */}
           {activeTab !== 'md-sync' && activeTab !== 'compare' && (
-            <div className="hidden min-[1360px]:block w-[300px] shrink-0 sticky top-20 self-start">
-              <AdSlot slotId="desktop-sidebar" />
+            <div className="hidden min-[1360px]:block w-[180px] shrink-0 sticky top-20 self-start">
+              <AdsterraBanner slot="sidebar" className="my-0" />
             </div>
           )}
         </div>
@@ -2411,7 +3324,7 @@ export default function App() {
       {activeModalRow && (
         <Suspense fallback={null}>
           <TenColumnModal
-            row={activeModalRow}
+            row={overlayCleanHeadersOntoRows([activeModalRow], cachedDafaMap)[0] || activeModalRow}
             allRows={allRows}
             isOpen={true}
             onClose={() => {
@@ -2446,6 +3359,7 @@ export default function App() {
 
       {/* Embedded PDF Page Verifier Modal */}
       {pdfViewerOpen && (
+        <ErrorBoundary sectionLabel="PDF दर्शक" onReset={() => setPdfViewerOpen(false)}>
         <Suspense fallback={null}>
           <PdfViewerModal
             isOpen={true}
@@ -2461,12 +3375,23 @@ export default function App() {
             allRows={allRows}
             cachedDafaMap={cachedDafaMap}
             onPageChange={setLivePdfPage}
+            onOpenReportForPdf={(pPath, pName, pg) => {
+              setPdfViewerOpen(false);
+              notifyUiClose('pdf-viewer');
+              handleOpenReportTools({
+                tab: 'report',
+                topic: `${pName} (पृष्ठ ${toDeva(pg)}) सम्बन्धी कानुनी विश्लेषण`,
+                factsOrNotes: `सन्दर्भ दस्तावेज: ${pName} (${pPath}), पृष्ठ ${toDeva(pg)}`,
+              });
+            }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Gemini AI PDF Summary Modal */}
       {pdfSummaryOpen && (
+        <ErrorBoundary sectionLabel="दस्तावेज सारांश" onReset={() => setPdfSummaryOpen(false)}>
         <Suspense fallback={null}>
           <PdfSummaryModal
             isOpen={true}
@@ -2499,10 +3424,12 @@ export default function App() {
             }}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Master Summary Store & Batch Generator Hub (Owner/Admin only) */}
       {isAdminOrOwner && masterHubOpen && (
+        <ErrorBoundary sectionLabel="मास्टर सारांश केन्द्र" onReset={() => setMasterHubOpen(false)}>
         <Suspense fallback={null}>
           <MasterSummaryHubModal
             isOpen={true}
@@ -2534,6 +3461,7 @@ export default function App() {
             onOpenExternalAiModal={handleOpenExternalAiModal}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Privacy Policy & Terms of Use Modals */}
@@ -2572,17 +3500,41 @@ export default function App() {
             }}
             target={externalAiTarget}
             currentUser={currentUser}
+            documents={documents}
             allRows={allRows}
             cachedDafaSummaries={cachedDafaSummaries}
             updafaInventory={updafaInventory}
             onRowsSaved={handleExternalAiRowsSaved}
             onDafasSaved={handleDafasSaved}
+            onPdfSaved={handlePdfsSaved}
+            isAdminOrOwner={isAdminOrOwner}
+          />
+        </Suspense>
+      )}
+
+      {/* Legal Document Analyzer, Cross-Check & Structured Report Builder */}
+      {reportToolsOpen && (
+        <Suspense fallback={null}>
+          <LegalReportAndAnalyzerModal
+            isOpen={true}
+            isAdminOrOwner={isAdminOrOwner}
+            onClose={() => {
+              setReportToolsOpen(false);
+              notifyUiClose('report-tools');
+            }}
+            allRows={allRows}
+            documents={documents}
+            cachedDafaMap={cachedDafaMap}
+            cachedPdfSummaries={cachedPdfSummaries}
+            onOpenPdf={handleOpenPdf}
+            initialSeed={reportToolsSeed}
           />
         </Suspense>
       )}
 
       {/* Multi-turn Legal Chatbot & Local/Google Search Drawer */}
       {(chatOpen || chatHasOpened) && (
+        <ErrorBoundary sectionLabel="कानुनी सहायक च्याट" onReset={() => setChatOpen(false)}>
         <Suspense fallback={null}>
           <LegalChatbotDrawer
             isOpen={chatOpen}
@@ -2602,6 +3554,7 @@ export default function App() {
             cachedPdfSummaries={cachedPdfSummaries}
           />
         </Suspense>
+        </ErrorBoundary>
       )}
 
       {/* Draggable, Non-Deletable Floating Legal Assistant Widget */}
@@ -2623,20 +3576,26 @@ export default function App() {
         documents={documents}
         cachedDafaMap={cachedDafaMap}
         cachedPdfSummaries={cachedPdfSummaries}
+        sabdakoshEntries={sabdakoshEntries}
         onExecuteVoiceAction={handleExecuteVoiceAction}
         getActiveContext={getVoiceActiveContext}
       />
 
+      {/* Footer Adsterra Banner just above Footer */}
+      <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
+        <AdsterraBanner slot="footer" />
+      </div>
+
       {/* Footer */}
-      <footer className="bg-white border-t border-slate-200 py-5 mt-8 text-xs text-slate-500">
+      <footer className="bg-[#FAF8F3] border-t border-[#DDD6C9] py-5 mt-4 text-xs text-stone-600">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
           <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-2 gap-y-1">
-            <span className="font-bold text-slate-900">नेपाली कानुनी दस्तावेजहरूको सङ्गालो</span>
+            <span className="font-bold text-[#13293D]">नेपाली कानुनी दस्तावेजहरूको सङ्गालो</span>
             <span aria-hidden="true">·</span>
             <button
               type="button"
               onClick={() => setPrivacyOpen(true)}
-              className="font-semibold text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer"
+              className="font-semibold text-[#1B3B5A] hover:text-[#8B1E2D] hover:underline cursor-pointer"
             >
               गोपनीयता नीति (Privacy Policy)
             </button>
@@ -2644,12 +3603,12 @@ export default function App() {
             <button
               type="button"
               onClick={() => setTermsOpen(true)}
-              className="font-semibold text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer"
+              className="font-semibold text-[#1B3B5A] hover:text-[#8B1E2D] hover:underline cursor-pointer"
             >
               प्रयोगका शर्तहरू (Terms of Use)
             </button>
           </div>
-          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2 gap-y-1 tabular-nums">
+          <div className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2 gap-y-1 tabular-nums text-stone-500">
             <span>{toDeva(totalSectionCount)} धारा तथा दफा</span>
             <span aria-hidden="true">·</span>
             <span>{toDeva(totalScheduleCount)} अनुसूची</span>
