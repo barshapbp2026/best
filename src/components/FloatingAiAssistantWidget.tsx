@@ -128,6 +128,8 @@ interface FloatingAiAssistantWidgetProps {
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
   sabdakoshEntries?: SabdakoshEntry[];
+  onEnsureSabdakoshLoaded?: () => Promise<SabdakoshEntry[]> | void;
+  onEnsureAllRowsLoaded?: () => Promise<LegalRow[]>;
   onExecuteVoiceAction?: (payload: VoiceActionPayload) => void;
   getActiveContext?: (transcript?: string) => Record<string, any>;
 }
@@ -196,6 +198,8 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   cachedDafaMap,
   cachedPdfSummaries = [],
   sabdakoshEntries = [],
+  onEnsureSabdakoshLoaded,
+  onEnsureAllRowsLoaded,
   onExecuteVoiceAction,
   getActiveContext,
 }) => {
@@ -309,8 +313,12 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
   useEffect(() => {
     if (hudVisible) {
       triggerAiPreloadNow(true);
+      void onEnsureAllRowsLoaded?.();
+      if (sabdakoshEntries.length === 0) {
+        void onEnsureSabdakoshLoaded?.();
+      }
     }
-  }, [hudVisible]);
+  }, [hudVisible, sabdakoshEntries.length, onEnsureSabdakoshLoaded, onEnsureAllRowsLoaded]);
 
   useEffect(() => {
     return subscribeMicPermissionState(granted => {
@@ -799,6 +807,14 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
 
       const cmdStartedAt = Date.now();
       try {
+        const [hydratedRows, hydratedDict] = await Promise.all([
+          onEnsureAllRowsLoaded ? onEnsureAllRowsLoaded().catch(() => allRows) : Promise.resolve(allRows),
+          sabdakoshEntries.length === 0 && onEnsureSabdakoshLoaded
+            ? Promise.resolve(onEnsureSabdakoshLoaded()).catch(() => sabdakoshEntries)
+            : Promise.resolve(sabdakoshEntries),
+        ]);
+        const effectiveRows = hydratedRows && hydratedRows.length > 0 ? hydratedRows : allRows;
+        const effectiveDict = hydratedDict && hydratedDict.length > 0 ? hydratedDict : sabdakoshEntries;
         const baseCtx = getActiveContext ? getActiveContext(cleanTranscript) : {};
         const ctx = {
           ...baseCtx,
@@ -811,11 +827,11 @@ export const FloatingAiAssistantWidget: React.FC<FloatingAiAssistantWidgetProps>
           transcript: cleanTranscript,
           preferredLanguage: preferredLang,
           kb: {
-            allRows,
+            allRows: effectiveRows,
             documents: effectiveVoiceDocuments,
             cachedDafaMap: cachedDafaMap || new Map(),
             cachedPdfSummaries,
-            sabdakoshEntries,
+            sabdakoshEntries: effectiveDict,
             activeContext: ctx,
           },
         });

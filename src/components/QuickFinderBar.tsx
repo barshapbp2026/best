@@ -95,6 +95,8 @@ interface QuickFinderBarProps {
   cachedDafaMap: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
   sabdakoshEntries?: SabdakoshEntry[];
+  onEnsureSabdakoshLoaded?: () => Promise<SabdakoshEntry[]> | void;
+  onEnsureAllRowsLoaded?: () => Promise<LegalRow[]>;
   onOpenModal: (row: LegalRow, contextList?: LegalRow[]) => void;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
   onOpenMdSync: (filename: string, page?: string) => void;
@@ -140,6 +142,8 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   cachedDafaMap,
   cachedPdfSummaries,
   sabdakoshEntries = [],
+  onEnsureSabdakoshLoaded,
+  onEnsureAllRowsLoaded,
   onOpenModal,
   onOpenPdf,
   onOpenMdSync,
@@ -182,18 +186,29 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
   const availableScopeFolders = useMemo(() => {
     const map = new Map<string, { folderId: string; folderName: string }>();
-    for (const row of allRows) {
-      if (row.folder_id && !map.has(row.folder_id)) {
-        map.set(row.folder_id, {
-          folderId: row.folder_id,
-          folderName: row.folder_name || row.folder_id,
-        });
+    if (documents && documents.length > 0) {
+      for (const doc of documents) {
+        if (doc.folderId && !map.has(doc.folderId)) {
+          map.set(doc.folderId, {
+            folderId: doc.folderId,
+            folderName: doc.folderName || doc.folderId,
+          });
+        }
+      }
+    } else {
+      for (const row of allRows) {
+        if (row.folder_id && !map.has(row.folder_id)) {
+          map.set(row.folder_id, {
+            folderId: row.folder_id,
+            folderName: row.folder_name || row.folder_id,
+          });
+        }
       }
     }
     return Array.from(map.values()).sort((a, b) =>
       a.folderId.localeCompare(b.folderId, 'ne', { numeric: true })
     );
-  }, [allRows]);
+  }, [documents, allRows]);
 
   const availableScopePdfs = useMemo(() => {
     const docs = documents && documents.length > 0
@@ -267,6 +282,16 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     [submittedQuery]
   );
 
+  React.useEffect(() => {
+    if (
+      (kindFilter === 'sabdartha' ||
+        (kindFilter === 'all' && singleWordDictFocus.isSingleWordFocus)) &&
+      sabdakoshEntries.length === 0
+    ) {
+      onEnsureSabdakoshLoaded?.();
+    }
+  }, [kindFilter, singleWordDictFocus.isSingleWordFocus, sabdakoshEntries.length, onEnsureSabdakoshLoaded]);
+
   const singleWordSabdakoshMatches: SabdakoshMatchResult[] = useMemo(() => {
     if (kindFilter !== 'all' || !singleWordDictFocus.isSingleWordFocus || !singleWordDictFocus.headword) {
       return [];
@@ -326,10 +351,12 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       const seq = ++localAiSeqRef.current;
       setLocalAiLoading(true);
       try {
+        const hydratedRows = onEnsureAllRowsLoaded ? await onEnsureAllRowsLoaded() : allRows;
+        const rowsForSearch = hydratedRows && hydratedRows.length > 0 ? hydratedRows : allRows;
         const res = await runLocalPortalAiSearch({
           query: trimmed,
           documents: documents || [],
-          allRows,
+          allRows: rowsForSearch,
           cachedDafaMap,
           cachedPdfSummaries,
           presetScope: activeScope,
@@ -348,7 +375,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
         }
       }
     },
-    [allRows, cachedDafaMap, cachedPdfSummaries, documents, kindFilter, activePresetScope]
+    [allRows, cachedDafaMap, cachedPdfSummaries, documents, kindFilter, activePresetScope, onEnsureAllRowsLoaded]
   );
 
   React.useEffect(() => {
@@ -636,6 +663,10 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       setAiError('');
     }
 
+    if (nextFilter === 'sabdartha' && sabdakoshEntries.length === 0) {
+      onEnsureSabdakoshLoaded?.();
+    }
+
     startFilterTransition(() => {
       setKindFilter(nextFilter);
     });
@@ -665,6 +696,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       setAiError('');
       return;
     }
+    void onEnsureAllRowsLoaded?.();
     void runLocalAiEngine(trimmed);
     void runAiSmartSearch(trimmed);
   };
@@ -868,6 +900,9 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
           <input
             type="text"
             value={query}
+            onFocus={() => {
+              void onEnsureAllRowsLoaded?.();
+            }}
             onChange={e => {
               setQuery(e.target.value);
               setAiError('');

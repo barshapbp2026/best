@@ -929,8 +929,8 @@ export function syncRowsWithSemanticBrain(
   fullDatasetRowCount = Math.max(fullDatasetRowCount, rows.length);
   pendingSyncSnapshot = { rows, cachedDafaMap, cachedPdfSummaries };
 
-  // Pre-warm BM25 index silently during browser idle so even the very first search/voice tap executes in ms
-  if (typeof window !== 'undefined') {
+  // Pre-warm BM25 index silently during browser idle on fast desktop connections only
+  if (typeof window !== 'undefined' && !shouldDeferAiPreloadOnConnection()) {
     if (bm25WarmupTimerId !== null) window.clearTimeout(bm25WarmupTimerId);
     bm25WarmupTimerId = window.setTimeout(() => {
       bm25WarmupTimerId = null;

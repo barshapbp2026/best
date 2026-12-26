@@ -118,8 +118,9 @@ function copyRepoDataToPublicPlugin(): Plugin {
         });
 
         // Hardlink canonical repo data files directly into dist/data/ (no duplicate copy in public/data/)
+        // Note: monolithic summaries.json (~24.6 MB) is intentionally excluded so dist/ stays safely
+        // below Cloudflare Pages' 25 MiB per-file limit; the app reads data/summary-shards/ instead.
         for (const fileName of [
-          'summaries.json',
           'pdfs.json',
           'pdf_voice_index.json',
           'updafa_inventory.json',
@@ -128,6 +129,14 @@ function copyRepoDataToPublicPlugin(): Plugin {
         ]) {
           try {
             linkOrCopyFileSync(path.join(dataDir, fileName), path.join(distDataDir, fileName), true);
+          } catch {
+            // non-fatal
+          }
+        }
+        const staleMonolithSummaries = path.join(distDataDir, 'summaries.json');
+        if (fs.existsSync(staleMonolithSummaries)) {
+          try {
+            fs.unlinkSync(staleMonolithSummaries);
           } catch {
             // non-fatal
           }
@@ -142,6 +151,15 @@ function copyRepoDataToPublicPlugin(): Plugin {
           // non-fatal
         }
         try {
+          copyDirRecursiveSync(
+            path.join(dataDir, 'rows'),
+            path.join(distDataDir, 'rows'),
+            { preferHardlink: true }
+          );
+        } catch {
+          // non-fatal
+        }
+        try {
           linkOrCopyFileSync(
             path.resolve(__dirname, 'src', 'data', 'all_rows.json'),
             path.join(distDataDir, 'all_rows.json'),
@@ -149,6 +167,24 @@ function copyRepoDataToPublicPlugin(): Plugin {
           );
         } catch {
           // non-fatal
+        }
+
+        // Remove oversized (>24 MiB) emitted ONNX WASM files so Cloudflare Pages (25 MiB limit) succeeds;
+        // src/workers/aiWorker.ts loads WASM from CDN on demand.
+        const distAssetsDir = path.join(distDir, 'assets');
+        if (fs.existsSync(distAssetsDir)) {
+          for (const entry of fs.readdirSync(distAssetsDir)) {
+            if (/^ort-wasm-.*\.wasm$/i.test(entry)) {
+              const wasmPath = path.join(distAssetsDir, entry);
+              try {
+                if (fs.statSync(wasmPath).size > 24 * 1024 * 1024) {
+                  fs.unlinkSync(wasmPath);
+                }
+              } catch {
+                // non-fatal
+              }
+            }
+          }
         }
 
         const distDebugAssets = path.resolve(distDir, 'assets', 'aistudio');

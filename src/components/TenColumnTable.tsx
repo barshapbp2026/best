@@ -112,7 +112,7 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
 
   // Collapsed state for folder groups & per-folder row cap to avoid mounting 5,900+ DOM rows initially
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
-  const [expandedFolderRowLimit, setExpandedFolderRowLimit] = useState<Record<string, boolean>>({});
+  const [expandedFolderRowLimit, setExpandedFolderRowLimit] = useState<Record<string, number>>({});
   const hasInitializedCollapseRef = React.useRef(false);
 
   // Pagination for flat-paginated mode
@@ -145,8 +145,8 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
       return { ...prev, [targetRow.folder_name]: false };
     });
     setExpandedFolderRowLimit(prev => {
-      if (prev[targetRow.folder_name]) return prev;
-      return { ...prev, [targetRow.folder_name]: true };
+      if ((prev[targetRow.folder_name] || 0) >= Number.MAX_SAFE_INTEGER) return prev;
+      return { ...prev, [targetRow.folder_name]: Number.MAX_SAFE_INTEGER };
     });
 
     if (viewMode === 'flat-paginated') {
@@ -1339,13 +1339,14 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
                     typeFilter !== 'all';
                   const isCollapsed = hasActiveFilter ? false : !!collapsedFolders[fName];
                   const INITIAL_FOLDER_ROW_LIMIT = 50;
-                  const showAllFolderRows =
-                    hasActiveFilter ||
-                    Boolean(expandedFolderRowLimit[fName]) ||
-                    fRows.length <= INITIAL_FOLDER_ROW_LIMIT;
-                  const visibleFRows = showAllFolderRows
-                    ? fRows
-                    : fRows.slice(0, INITIAL_FOLDER_ROW_LIMIT);
+                  const folderRenderCap = Math.max(
+                    INITIAL_FOLDER_ROW_LIMIT,
+                    expandedFolderRowLimit[fName] || INITIAL_FOLDER_ROW_LIMIT
+                  );
+                  const visibleFRows =
+                    hasActiveFilter || fRows.length <= folderRenderCap
+                      ? fRows
+                      : fRows.slice(0, folderRenderCap);
                   const hiddenRowCount = Math.max(0, fRows.length - visibleFRows.length);
                   const targetFolderId = folderNameToId.get(fName) || '';
                   const folderId = targetFolderId || fRows[0]?.folder_id || '';
@@ -1407,11 +1408,14 @@ export const TenColumnTable: React.FC<TenColumnTableProps> = ({
                             <button
                               type="button"
                               onClick={() =>
-                                setExpandedFolderRowLimit(prev => ({ ...prev, [fName]: true }))
+                                setExpandedFolderRowLimit(prev => ({
+                                  ...prev,
+                                  [fName]: Math.max(INITIAL_FOLDER_ROW_LIMIT, prev[fName] || INITIAL_FOLDER_ROW_LIMIT) + 150,
+                                }))
                               }
                               className="px-3.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold text-xs transition-colors cursor-pointer"
                             >
-                              बाँकी {hiddenRowCount.toLocaleString('ne-NP')} रेकर्ड देखाउनुहोस् (कुल {fRows.length.toLocaleString('ne-NP')})
+                              थप {Math.min(150, hiddenRowCount).toLocaleString('ne-NP')} रेकर्ड देखाउनुहोस् (बाँकी {hiddenRowCount.toLocaleString('ne-NP')})
                             </button>
                           </td>
                         </tr>

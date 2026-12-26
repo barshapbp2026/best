@@ -341,6 +341,8 @@ export const TenColumnModal: React.FC<TenColumnModalProps> = ({
   const displayTitleName = pickBestCleanTitle({
     incomingTitle: dafaSummary?.titleName,
     existingRowTitle: rawDisplayTitleName,
+    fallbackUpdafaTitle:
+      dafaSummary?.updafaItems?.length === 1 ? dafaSummary.updafaItems[0]?.title : '',
   });
   const displayTitlePage = getDisplaySectionPage(row);
   const displayAnusuchiId = formatAnusuchiIdOnly(row.anusuchi_id);

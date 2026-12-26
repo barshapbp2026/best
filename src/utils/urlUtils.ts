@@ -180,7 +180,7 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
   });
 
   // 1. Top unique static URLs first
-  for (const alias of sortedAliases.slice(0, 3)) {
+  for (const alias of sortedAliases.slice(0, 2)) {
     const staticUrl = toStaticPdfUrl(alias);
     if (staticUrl) candidates.push(staticUrl);
   }
@@ -188,8 +188,8 @@ export function getPdfCandidateUrls(pdfPath: string): string[] {
   // 2. Express / Vercel API proxy fallback (handles dynamic/GitHub-synced PDFs & disk aliases)
   candidates.push(proxyUrl);
 
-  // 3. Remote GitHub Raw URLs (top 2 unique canonical aliases)
-  for (const alias of sortedAliases.slice(0, 2)) {
+  // 3. Remote GitHub Raw URL fallback
+  for (const alias of sortedAliases.slice(0, 1)) {
     const githubRaw = toGitHubRawUrl(alias);
     if (githubRaw) candidates.push(githubRaw);
   }

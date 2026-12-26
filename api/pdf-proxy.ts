@@ -217,6 +217,24 @@ export default async function handler(req: any, res: any) {
 
   for (const ghUrl of ghUrls) {
     try {
+      const headCtrl = new AbortController();
+      const headTimer = setTimeout(() => headCtrl.abort(), 3500);
+      const ghHead = await fetch(ghUrl, {
+        method: 'HEAD',
+        headers: ghHeaders,
+        signal: headCtrl.signal,
+      }).finally(() => clearTimeout(headTimer));
+      if (!ghHead.ok) continue;
+
+      const contentLength = Number(ghHead.headers.get('content-length') || '0');
+      // Public repo or files near/above Vercel's 4.5 MB response ceiling MUST redirect (307)
+      // instead of buffering into serverless function memory.
+      if (!process.env.GITHUB_TOKEN || contentLength === 0 || contentLength > 4_200_000) {
+        res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800');
+        return res.redirect(307, ghUrl);
+      }
+
+      // Small private-repo PDFs (<= 4.2 MB) that require server-side GITHUB_TOKEN header
       const ghResp = await fetch(ghUrl, { headers: ghHeaders });
       if (!ghResp.ok) continue;
       const buf = Buffer.from(await ghResp.arrayBuffer());
@@ -230,7 +248,10 @@ export default async function handler(req: any, res: any) {
           ? `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`
           : 'inline'
       );
-      res.setHeader('Cache-Control', 'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000');
+      res.setHeader(
+        'Cache-Control',
+        'public, max-age=86400, s-maxage=604800, stale-while-revalidate=2592000'
+      );
       res.setHeader('Content-Length', String(buf.byteLength));
       return res.status(200).send(buf);
     } catch {

@@ -1141,7 +1141,7 @@ async function commitJsonFileToGitHub(
   }
 }
 
-async function readFallbackJsonFromGitHubOrLocal<T>(
+export async function readFallbackJsonFromGitHubOrLocal<T>(
   repoRelPath: string
 ): Promise<T | null> {
   const { repo, branch } = getGitHubDataRepoConfig();

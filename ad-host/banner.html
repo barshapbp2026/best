@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer-when-downgrade" />
+    <title>Ad Banner</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var ALLOWED_KEYS = {
+          c6cd23701a92f06b9a87dc5a88bae324: { w: 300, h: 250 },
+          '918f126fad94dbec5edaba9f360a32b8': { w: 728, h: 90 },
+          '3e25feeba96ab869e84247468f0c9e4d': { w: 160, h: 600 },
+        };
+        var params = new URLSearchParams(window.location.search);
+        var key = String(params.get('key') || '').trim();
+        var spec = ALLOWED_KEYS[key];
+        if (!spec) return;
+
+        window.atOptions = {
+          key: key,
+          format: 'iframe',
+          height: spec.h,
+          width: spec.w,
+          params: {},
+        };
+
+        var s = document.createElement('script');
+        s.setAttribute('data-cfasync', 'false');
+        s.src = 'https://bauval.org/22/' + key;
+        document.body.appendChild(s);
+      })();
+    </script>
+  </body>
+</html>

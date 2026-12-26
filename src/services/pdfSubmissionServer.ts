@@ -1,6 +1,8 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 import { PDFDocument } from 'pdf-lib';
 import { validateNepaliSubmissionFilename } from '../utils/pdfUploadValidation.js';
@@ -13,6 +15,7 @@ import {
 } from './officialSourcesMonitor.js';
 import {
   fetchGitHubWithSmartAuth,
+  fetchRawGitHubWithSmartAuth,
   probeGitHubUserAndRepos,
   resolveGitHubToken,
   type AccessibleGitHubRepoSummary,
@@ -25,6 +28,7 @@ import {
   isTursoConfigured,
   listCustomLegalRowsFromTurso,
   listPdfSubmissionsFromTurso,
+  readFallbackJsonFromGitHubOrLocal,
   replaceCustomLegalRowsForPdfInTurso,
   setAppKvStateInTurso,
   upsertPdfSubmissionInTurso,
@@ -48,6 +52,7 @@ import type {
   UpdafaSummaryItem,
 } from '../types.js';
 
+const IS_SERVERLESS_VERCEL = Boolean(process.env.VERCEL);
 const SERVICE_DIR =
   typeof import.meta.dirname === 'string' && import.meta.dirname
     ? import.meta.dirname
@@ -55,7 +60,9 @@ const SERVICE_DIR =
       ? path.dirname(fileURLToPath(import.meta.url))
       : process.cwd();
 const PROJECT_ROOT = path.resolve(SERVICE_DIR, '../..');
-const STAGING_DIR = path.resolve(PROJECT_ROOT, 'submissions_pending');
+const STAGING_DIR = IS_SERVERLESS_VERCEL
+  ? path.join(os.tmpdir(), 'any-pdf-submissions-pending')
+  : path.resolve(PROJECT_ROOT, 'submissions_pending');
 const STAGING_SCREENSHOTS_DIR = path.resolve(STAGING_DIR, 'screenshots');
 const STAGING_INDEX_FILE = path.resolve(STAGING_DIR, 'submissions_index.json');
 const GITHUB_SHA_SNAPSHOT_FILE = path.resolve(STAGING_DIR, 'github_sha_snapshot.json');
@@ -141,8 +148,65 @@ function resolveInsideDir(baseDir: string, ...segments: string[]): string {
 }
 
 function ensureStagingDir(): void {
-  fs.mkdirSync(STAGING_DIR, { recursive: true });
-  fs.mkdirSync(STAGING_SCREENSHOTS_DIR, { recursive: true });
+  try {
+    fs.mkdirSync(STAGING_DIR, { recursive: true });
+    fs.mkdirSync(STAGING_SCREENSHOTS_DIR, { recursive: true });
+  } catch {
+    // Non-fatal in read-only serverless environments
+  }
+}
+
+const KNOWN_PORTAL_FOLDER_NAMES = new Set<string>([
+  '१. नेपालको संबिधान र मुलुकी संहिता',
+  '१. नेपालको संबिधान र मुलुकी ऐन',
+  '१. संबिधान र मुलुकी संहिता',
+  '२. ऐन',
+  '३. अध्यादेश',
+  '४. नियमावली',
+  '५. निर्देशिका',
+  '६. कार्यविधि',
+  '७. गठन आदेश',
+  '८. आयोग',
+  '९. मापदण्ड',
+  '१०. कानुनी संगालो',
+  '११. जोड्नु पर्ने कानुन',
+  '१२. नेपाल राजपत्र',
+  '१३. संग्रह गरिएका ऐन/कानून',
+  '१४. प्रमुख कानुनी शब्दकोश र अर्थ',
+]);
+
+function readBaseDocumentsSummarySafe(): DocumentSummary[] {
+  try {
+    const req = createRequire(import.meta.url);
+    const bundled = req('../../src/data/documents_summary.json');
+    if (Array.isArray(bundled)) return bundled as DocumentSummary[];
+  } catch {
+    // ignore createRequire miss
+  }
+  try {
+    if (fs.existsSync(BASE_DOCUMENTS_SUMMARY_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(BASE_DOCUMENTS_SUMMARY_FILE, 'utf8'));
+      if (Array.isArray(parsed)) return parsed as DocumentSummary[];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function assertPortalFolderAllowed(folderName: string): string {
+  const folderDir = resolveInsideDir(PUBLIC_PDFS_DIR, folderName);
+  if (fs.existsSync(folderDir) && fs.statSync(folderDir).isDirectory()) {
+    return folderDir;
+  }
+  if (KNOWN_PORTAL_FOLDER_NAMES.has(folderName.normalize('NFC'))) {
+    return folderDir;
+  }
+  const baseDocs = readBaseDocumentsSummarySafe();
+  if (baseDocs.some(d => String(d?.folderName || '').normalize('NFC') === folderName.normalize('NFC'))) {
+    return folderDir;
+  }
+  throw new Error('छानिएको फोल्डर रिपोमा उपलब्ध छैन।');
 }
 
 function parseAndValidateScreenshotBase64(rawInput: string): {
@@ -526,18 +590,11 @@ function readBaseDocumentPathsSet(): Set<string> {
   const set = new Set<string>(
     MASTER_SANGALO_CANDIDATE_PATHS.map(p => String(p).normalize('NFC').trim())
   );
-  try {
-    if (!fs.existsSync(BASE_DOCUMENTS_SUMMARY_FILE)) return set;
-    const parsed = JSON.parse(fs.readFileSync(BASE_DOCUMENTS_SUMMARY_FILE, 'utf8'));
-    if (!Array.isArray(parsed)) return set;
-    for (const d of parsed) {
-      const p = String(d?.path || '').normalize('NFC').trim();
-      if (p) set.add(p);
-    }
-    return set;
-  } catch {
-    return set;
+  for (const d of readBaseDocumentsSummarySafe()) {
+    const p = String(d?.path || '').normalize('NFC').trim();
+    if (p) set.add(p);
   }
+  return set;
 }
 
 export async function listServerStagingQueue(): Promise<PdfSubmissionRecord[]> {
@@ -563,11 +620,8 @@ export async function stageUserUploadedPdf(params: {
     throw new Error('कृपया लक्षित फोल्डर छान्नुहोस्।');
   }
 
-  // Verify folderName maps to a legitimate directory inside public/pdfs
-  const folderDir = resolveInsideDir(PUBLIC_PDFS_DIR, folderName);
-  if (!fs.existsSync(folderDir) || !fs.statSync(folderDir).isDirectory()) {
-    throw new Error('छानिएको फोल्डर रिपो भित्र फेला परेन।');
-  }
+  // Verify folderName maps to a legitimate portal folder (also works in serverless without public/pdfs)
+  assertPortalFolderAllowed(folderName);
 
   const nameCheck = validateNepaliSubmissionFilename(params.pdfName);
   if (!nameCheck.valid) {
@@ -658,6 +712,12 @@ export async function stageUserUploadedPdf(params: {
       screenshotParsed.buffer.toString('base64'),
       screenshotParsed.mime
     );
+    if (pdfBuffer.length <= 3_500_000) {
+      await setAppKvStateInTurso(`staged_pdf_${stagingId}`, {
+        base64: rawBase64,
+        updatedAt: nowIso,
+      }).catch(() => null);
+    }
   }
 
   return { record };
@@ -670,6 +730,25 @@ export function resolveStagedPdfPath(stagingId: string): string {
     throw new Error('प्रतीक्षारत PDF फाइल फेला परेन।');
   }
   return candidate;
+}
+
+export async function resolveStagedPdfBuffer(stagingId: string): Promise<{
+  filePath?: string;
+  buffer?: Buffer;
+}> {
+  const safeId = assertSafeAlphanumericId(stagingId, 'stagingId');
+  const candidate = resolveInsideDir(STAGING_DIR, `${safeId}.pdf`);
+  if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+    return { filePath: candidate, buffer: fs.readFileSync(candidate) };
+  }
+  if (isTursoConfigured()) {
+    const kv = await getAppKvStateFromTurso<{ base64?: string }>(`staged_pdf_${safeId}`);
+    const b64 = String(kv?.base64 || '').trim();
+    if (b64) {
+      return { buffer: Buffer.from(b64, 'base64') };
+    }
+  }
+  throw new Error('प्रतीक्षारत PDF फाइल फेला परेन।');
 }
 
 export function resolveStagedScreenshotPath(stagingId: string): {
@@ -856,26 +935,30 @@ export async function reviewPdfSubmissionOnServer(params: {
   if (!folderId || !folderName) {
     throw new Error('लक्षित फोल्डर आवश्यक छ।');
   }
-  const folderDir = resolveInsideDir(PUBLIC_PDFS_DIR, folderName);
-  if (!fs.existsSync(folderDir) || !fs.statSync(folderDir).isDirectory()) {
-    throw new Error('छानिएको फोल्डर रिपोमा उपलब्ध छैन।');
-  }
+  const folderDir = assertPortalFolderAllowed(folderName);
 
   const nameCheck = validateNepaliSubmissionFilename(params.pdfName || baseRec?.pdfName || '');
   if (!nameCheck.valid) {
     throw new Error(nameCheck.errors[0] || 'अमान्य नेपाली PDF नाम।');
   }
 
-  const stagedFilePath = resolveStagedPdfPath(stagingId);
-  const pdfBuffer = fs.readFileSync(stagedFilePath);
+  const staged = await resolveStagedPdfBuffer(stagingId);
+  const pdfBuffer = staged.buffer || (staged.filePath ? fs.readFileSync(staged.filePath) : Buffer.alloc(0));
+  if (pdfBuffer.length < 100) {
+    throw new Error('प्रतीक्षारत PDF फाइल फेला परेन।');
+  }
 
-  const targetDir = subfolderName
-    ? resolveInsideDir(folderDir, subfolderName)
-    : folderDir;
-  fs.mkdirSync(targetDir, { recursive: true });
-  const finalFilePath = resolveInsideDir(targetDir, nameCheck.canonicalName);
-  fs.writeFileSync(finalFilePath, pdfBuffer);
-  resetLocalPdfIndex();
+  if (!IS_SERVERLESS_VERCEL) {
+    try {
+      const targetDir = subfolderName ? resolveInsideDir(folderDir, subfolderName) : folderDir;
+      fs.mkdirSync(targetDir, { recursive: true });
+      const finalFilePath = resolveInsideDir(targetDir, nameCheck.canonicalName);
+      fs.writeFileSync(finalFilePath, pdfBuffer);
+      resetLocalPdfIndex();
+    } catch {
+      // ignore read-only fs errors
+    }
+  }
 
   const targetPdfPath = subfolderName
     ? `pdfs/${folderName}/${subfolderName}/${nameCheck.canonicalName}`
@@ -1080,10 +1163,7 @@ export async function importOfficialPdfToRepo(params: {
   if (!folderId || !folderName) {
     throw new Error('कृपया लक्षित फोल्डर छान्नुहोस्।');
   }
-  const folderDir = resolveInsideDir(PUBLIC_PDFS_DIR, folderName);
-  if (!fs.existsSync(folderDir) || !fs.statSync(folderDir).isDirectory()) {
-    throw new Error('छानिएको फोल्डर रिपोमा उपलब्ध छैन।');
-  }
+  const folderDir = assertPortalFolderAllowed(folderName);
 
   const nameCheck = validateNepaliSubmissionFilename(params.pdfName);
   if (!nameCheck.valid) {
@@ -1136,11 +1216,17 @@ export async function importOfficialPdfToRepo(params: {
     throw new Error('प्राप्त PDF फाइल पार्स गर्न सकिएन।');
   }
 
-  const targetDir = subfolderName ? resolveInsideDir(folderDir, subfolderName) : folderDir;
-  fs.mkdirSync(targetDir, { recursive: true });
-  const finalFilePath = resolveInsideDir(targetDir, nameCheck.canonicalName);
-  fs.writeFileSync(finalFilePath, pdfBuffer);
-  resetLocalPdfIndex();
+  if (!IS_SERVERLESS_VERCEL) {
+    try {
+      const targetDir = subfolderName ? resolveInsideDir(folderDir, subfolderName) : folderDir;
+      fs.mkdirSync(targetDir, { recursive: true });
+      const finalFilePath = resolveInsideDir(targetDir, nameCheck.canonicalName);
+      fs.writeFileSync(finalFilePath, pdfBuffer);
+      resetLocalPdfIndex();
+    } catch {
+      // ignore read-only fs errors
+    }
+  }
 
   const targetPdfPath = subfolderName
     ? `pdfs/${folderName}/${subfolderName}/${nameCheck.canonicalName}`
@@ -1637,10 +1723,17 @@ export async function syncGitHubPdfToPortal(params: {
     let templateRows = allCustomRows.filter(
       r => canonicalFilenameKey(r.pdf_path || r.pdf_name) === cFile
     );
-    if (templateRows.length === 0 && fs.existsSync(BASE_ALL_ROWS_FILE)) {
+    if (templateRows.length === 0) {
       try {
-        const baseRows = JSON.parse(fs.readFileSync(BASE_ALL_ROWS_FILE, 'utf8')) as LegalRow[];
-        if (Array.isArray(baseRows)) {
+        let baseRows: LegalRow[] = [];
+        if (fs.existsSync(BASE_ALL_ROWS_FILE)) {
+          const parsed = JSON.parse(fs.readFileSync(BASE_ALL_ROWS_FILE, 'utf8'));
+          if (Array.isArray(parsed)) baseRows = parsed as LegalRow[];
+        } else {
+          const ghRows = await readFallbackJsonFromGitHubOrLocal<LegalRow[]>('src/data/all_rows.json');
+          if (Array.isArray(ghRows)) baseRows = ghRows;
+        }
+        if (baseRows.length > 0) {
           templateRows = baseRows.filter(
             r => canonicalFilenameKey(r.pdf_path || r.pdf_name) === cFile
           );
@@ -1767,10 +1860,7 @@ export async function modifyRepoPdf(params: {
   if (!folderId || !folderName) {
     throw new Error('कृपया लक्षित फोल्डर छान्नुहोस्।');
   }
-  const folderDir = resolveInsideDir(PUBLIC_PDFS_DIR, folderName);
-  if (!fs.existsSync(folderDir) || !fs.statSync(folderDir).isDirectory()) {
-    throw new Error('छानिएको फोल्डर रिपोमा उपलब्ध छैन।');
-  }
+  const folderDir = assertPortalFolderAllowed(folderName);
 
   const nameCheck = validateNepaliSubmissionFilename(params.pdfName);
   if (!nameCheck.valid) {
@@ -1784,19 +1874,46 @@ export async function modifyRepoPdf(params: {
   const oldRelWithoutPdfs = oldPath.replace(/^pdfs\//, '');
   const oldLocalPath = resolveInsideDir(PUBLIC_PDFS_DIR, oldRelWithoutPdfs);
   const targetDir = subfolderName ? resolveInsideDir(folderDir, subfolderName) : folderDir;
-  fs.mkdirSync(targetDir, { recursive: true });
   const newLocalPath = resolveInsideDir(targetDir, nameCheck.canonicalName);
 
   let fileSize = 0;
   let pdfBuffer: Buffer | null = null;
-  if (fs.existsSync(oldLocalPath) && fs.statSync(oldLocalPath).isFile()) {
+  if (!IS_SERVERLESS_VERCEL && fs.existsSync(oldLocalPath) && fs.statSync(oldLocalPath).isFile()) {
     pdfBuffer = fs.readFileSync(oldLocalPath);
     fileSize = pdfBuffer.length;
     if (oldLocalPath !== newLocalPath) {
-      fs.writeFileSync(newLocalPath, pdfBuffer);
-      fs.unlinkSync(oldLocalPath);
+      try {
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.writeFileSync(newLocalPath, pdfBuffer);
+        fs.unlinkSync(oldLocalPath);
+      } catch {
+        // ignore read-only fs errors
+      }
     }
     resetLocalPdfIndex();
+  } else if (oldPath !== newPath) {
+    try {
+      const cfg = await getActiveGitHubRepoConfig();
+      const repo = (process.env.GITHUB_SUBMISSIONS_REPO || cfg.repo).trim();
+      const branch = cfg.branch.trim();
+      const encOld = oldPath.split('/').filter(Boolean).map(encodeURIComponent).join('/');
+      for (const ghUrl of [
+        `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/public/${encOld}`,
+        `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${encOld}`,
+      ]) {
+        const resp = await fetchRawGitHubWithSmartAuth(ghUrl, AbortSignal.timeout(12000)).catch(() => null);
+        if (resp && resp.ok) {
+          const ab = await resp.arrayBuffer();
+          if (ab.byteLength > 100) {
+            pdfBuffer = Buffer.from(ab);
+            fileSize = pdfBuffer.length;
+            break;
+          }
+        }
+      }
+    } catch {
+      // non-fatal; metadata & custom rows move still completes
+    }
   }
 
   let githubPushed = false;
@@ -1934,9 +2051,13 @@ export async function removeRepoPdf(params: {
   // Delete local file if it exists inside public/pdfs
   const relWithoutPdfs = targetPath.replace(/^pdfs\//, '');
   const localFile = resolveInsideDir(PUBLIC_PDFS_DIR, relWithoutPdfs);
-  if (fs.existsSync(localFile) && fs.statSync(localFile).isFile()) {
-    fs.unlinkSync(localFile);
-    resetLocalPdfIndex();
+  if (!IS_SERVERLESS_VERCEL && fs.existsSync(localFile) && fs.statSync(localFile).isFile()) {
+    try {
+      fs.unlinkSync(localFile);
+      resetLocalPdfIndex();
+    } catch {
+      // ignore read-only fs errors
+    }
   }
 
   // Remove from approved uploads manifest

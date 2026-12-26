@@ -108,13 +108,12 @@ import { buildDafaSummaryDocId, findBestDafaRecordForRow } from './utils/summary
 import { overlayCleanHeadersOntoRows } from './utils/externalAiAutoSync';
 import { buildSectionSpokenNepali } from './utils/cleanSpokenNepali';
 import { groupPortalSearchMatchesByDocument } from './utils/localVoiceAssistant';
-import {
-  scheduleSilentAiPreload,
-  syncRowsWithSemanticBrain,
-} from './utils/localSemanticBrain';
+import { syncRowsWithSemanticBrain } from './utils/localSemanticBrain';
 import {
   clearClientAuthRole,
   ensurePdfDafaShardLoaded,
+  ensureSabdakoshLoaded,
+  ensureUpdafaInventoryLoaded,
   fetchAuthRoleFromServer,
   getLastAuthRoleError,
   listAllCachedDafaSummaries,
@@ -169,7 +168,7 @@ import { triggerTapHaptic } from './utils/hapticFeedback';
 
 // Lightweight 72 KB document index for instant first paint; large datasets hydrate asynchronously
 import documentsSummaryData from './data/documents_summary.json';
-import { loadAllRowsData } from './utils/lazyLegalDatasets';
+import { loadAllRowsData, loadFolderRows } from './utils/lazyLegalDatasets';
 
 let repoSubmissionsEndpointsMissing = false;
 
@@ -443,8 +442,10 @@ export default function App() {
     [githubDiffs, approvedUploads, documents]
   );
 
+  const [allRowsLoaded, setAllRowsLoaded] = useState<boolean>(false);
+
   const { totalSectionCount, totalScheduleCount } = useMemo(() => {
-    if (allRows.length > 0) {
+    if (allRowsLoaded && allRows.length > 0) {
       let sections = 0;
       let schedules = 0;
       for (const r of allRows) {
@@ -460,7 +461,7 @@ export default function App() {
       schedules += Number(d.totalSchedules) || 0;
     }
     return { totalSectionCount: sections, totalScheduleCount: schedules };
-  }, [allRows, documents]);
+  }, [allRowsLoaded, allRows, documents]);
 
   // Navigation tab state - restored from URL hash / sessionStorage so refreshes preserve active folder/view
   const [activeTab, setActiveTab] = useState<string>(() => getInitialWorkspaceTab());
@@ -570,11 +571,6 @@ export default function App() {
     userPrompt?: string;
     assistantReply?: string;
   } | null>(null);
-
-  // Silent background AI brain preload after initial page & PDFs settle (Option B: desktop fast connections only)
-  useEffect(() => {
-    return scheduleSilentAiPreload(12000);
-  }, []);
 
   // Pre-selected document filter when user clicks from Directory
   const [selectedDocFilter, setSelectedDocFilter] = useState<string>('all');
@@ -691,21 +687,67 @@ export default function App() {
   ]);
   const [repairedPdfs, setRepairedPdfs] = useState<StoredPdfSummaryRecord[]>([]);
   const [repairedDafas, setRepairedDafas] = useState<StoredDafaSummaryRecord[]>([]);
+  const folderRowsMapRef = useRef<Map<string, LegalRow[]>>(new Map());
+  const allRowsLoadedRef = useRef<boolean>(false);
+  const fullRowsSnapshotRef = useRef<LegalRow[]>([]);
+
+  const ensureAllRowsLoaded = useCallback(async (): Promise<LegalRow[]> => {
+    if (allRowsLoadedRef.current && fullRowsSnapshotRef.current.length > 0) {
+      return fullRowsSnapshotRef.current;
+    }
+    const rows = await loadAllRowsData();
+    if (rows.length > 0) {
+      allRowsLoadedRef.current = true;
+      fullRowsSnapshotRef.current = rows;
+      if (isMountedRef.current) {
+        setAllRowsLoaded(true);
+        setBaseRows(rows);
+      }
+    }
+    return rows;
+  }, []);
+
+  const ensureFolderRowsLoaded = useCallback(async (folderNameOrId: string): Promise<LegalRow[]> => {
+    if (!folderNameOrId || allRowsLoadedRef.current) {
+      return fullRowsSnapshotRef.current;
+    }
+    if (folderRowsMapRef.current.has(folderNameOrId)) {
+      return folderRowsMapRef.current.get(folderNameOrId)!;
+    }
+    const rows = await loadFolderRows(folderNameOrId);
+    if (!allRowsLoadedRef.current && rows.length > 0) {
+      folderRowsMapRef.current.set(folderNameOrId, rows);
+      const merged = Array.from(folderRowsMapRef.current.values()).flat();
+      if (isMountedRef.current) {
+        setBaseRows(merged);
+      }
+    }
+    return rows;
+  }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void loadAllRowsData()
-        .then(rows => {
-          if (!cancelled) setBaseRows(rows);
-        })
-        .catch(() => null);
-    }, 0);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, []);
+    const activeFolder = FOLDERS_CONFIG.find(f => f.id === activeTab);
+    if (activeFolder) {
+      void ensureFolderRowsLoaded(activeFolder.folderName).catch(() => null);
+      return;
+    }
+    if (
+      activeTab === 'all' ||
+      activeTab === 'compare' ||
+      activeTab === 'md-sync' ||
+      activeTab === 'folder-13' ||
+      activeTab === 'folder-14' ||
+      activeTab === 'admin-folder'
+    ) {
+      void ensureAllRowsLoaded().catch(() => null);
+    }
+  }, [activeTab, ensureFolderRowsLoaded, ensureAllRowsLoaded]);
+
+  useEffect(() => {
+    if (masterHubOpen || reportToolsOpen || chatOpen || externalAiModalOpen) {
+      void ensureAllRowsLoaded().catch(() => null);
+    }
+  }, [masterHubOpen, reportToolsOpen, chatOpen, externalAiModalOpen, ensureAllRowsLoaded]);
 
   const [rawFirestorePdfSummaries, setRawFirestorePdfSummaries] = useState<StoredPdfSummaryRecord[]>([]);
   const [rawFirestoreDafaSummaries, setRawFirestoreDafaSummaries] = useState<StoredDafaSummaryRecord[]>([]);
@@ -819,11 +861,13 @@ export default function App() {
         }),
         listCachedUpdafaInventory({
           forceRefresh,
+          cacheOnly: !forceRefresh,
           onBackgroundUpdate: updatedInv =>
             startTransition(() => setUpdafaInventory(updatedInv)),
         }),
         fetchSabdakoshFromTursoOrStatic({
           forceRefresh,
+          cacheOnly: !forceRefresh,
           onBackgroundUpdate: updatedEntries =>
             startTransition(() => setSabdakoshEntries(updatedEntries)),
         }),
@@ -832,8 +876,12 @@ export default function App() {
       startTransition(() => {
         setRawFirestorePdfSummaries(pdfs);
         setRawFirestoreDafaSummaries(dafas);
-        setUpdafaInventory(inventory);
-        setSabdakoshEntries(sabdakoshRes.entries);
+        if (inventory.length > 0 || forceRefresh) {
+          setUpdafaInventory(inventory);
+        }
+        if (sabdakoshRes.entries.length > 0 || forceRefresh) {
+          setSabdakoshEntries(sabdakoshRes.entries);
+        }
       });
 
       return {
@@ -846,6 +894,37 @@ export default function App() {
       return null;
     }
   }, []);
+
+  const ensureSabdakoshState = useCallback(async (): Promise<SabdakoshEntry[]> => {
+    const res = await ensureSabdakoshLoaded();
+    if (res.entries.length > 0 && isMountedRef.current) {
+      startTransition(() => setSabdakoshEntries(res.entries));
+    }
+    return res.entries;
+  }, []);
+
+  const ensureUpdafaState = useCallback(async (): Promise<PdfUpdafaInventoryRecord[]> => {
+    const records = await ensureUpdafaInventoryLoaded();
+    if (records.length > 0 && isMountedRef.current) {
+      startTransition(() => setUpdafaInventory(records));
+    }
+    return records;
+  }, []);
+
+  useEffect(() => {
+    if (
+      (activeTab === 'admin-folder' || masterHubOpen || externalAiModalOpen) &&
+      updafaInventory.length === 0
+    ) {
+      void ensureUpdafaState().catch(() => null);
+    }
+  }, [activeTab, masterHubOpen, externalAiModalOpen, updafaInventory.length, ensureUpdafaState]);
+
+  useEffect(() => {
+    if (activeTab === 'admin-folder' && sabdakoshEntries.length === 0) {
+      void ensureSabdakoshState().catch(() => null);
+    }
+  }, [activeTab, sabdakoshEntries.length, ensureSabdakoshState]);
 
   const handleScanUpdafaInventory = useCallback(
     async (opts?: { includeOcrWithAi?: boolean; targetPdfPath?: string }) => {
@@ -2815,6 +2894,8 @@ export default function App() {
           cachedDafaMap={cachedDafaMap}
           cachedPdfSummaries={cachedPdfSummaries}
           sabdakoshEntries={sabdakoshEntries}
+          onEnsureSabdakoshLoaded={ensureSabdakoshState}
+          onEnsureAllRowsLoaded={ensureAllRowsLoaded}
           onOpenModal={handleOpenModal}
           onOpenPdf={handleOpenPdf}
           onOpenMdSync={handleOpenInMdSync}
@@ -3078,6 +3159,7 @@ export default function App() {
             cachedDafaMap={cachedDafaMap}
             cachedPdfSummaries={cachedPdfSummaries}
             sabdakoshEntries={sabdakoshEntries}
+            onEnsureSabdakoshLoaded={ensureSabdakoshState}
             docStatusByPath={summaryCoverage.docStatusByPath}
             folderStatus={
               summaryCoverage.folderStatusByName.get(activeFolderConfig.folderName) ||
@@ -3577,6 +3659,8 @@ export default function App() {
         cachedDafaMap={cachedDafaMap}
         cachedPdfSummaries={cachedPdfSummaries}
         sabdakoshEntries={sabdakoshEntries}
+        onEnsureSabdakoshLoaded={ensureSabdakoshState}
+        onEnsureAllRowsLoaded={ensureAllRowsLoaded}
         onExecuteVoiceAction={handleExecuteVoiceAction}
         getActiveContext={getVoiceActiveContext}
       />

@@ -186,6 +186,7 @@ export interface UnifiedFolderViewProps {
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
   sabdakoshEntries?: SabdakoshEntry[];
+  onEnsureSabdakoshLoaded?: () => void;
   docStatusByPath?: Map<string, DocSummaryCoverage>;
   folderStatus?: FolderSummaryCoverage;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
@@ -209,6 +210,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   cachedDafaMap,
   cachedPdfSummaries,
   sabdakoshEntries = [],
+  onEnsureSabdakoshLoaded,
   docStatusByPath,
   folderStatus,
   onOpenPdf,
@@ -278,6 +280,8 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   const [typeFilter, setTypeFilter] = useState<'all' | 'दफा' | 'अनुसूची'>('all');
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(100);
+  const [allModeRenderLimit, setAllModeRenderLimit] = useState<number>(150);
+  const [expandedCardSearchPaths, setExpandedCardSearchPaths] = useState<Record<string, boolean>>({});
 
   // Strict subfolder isolation: when a subfolder is selected, ONLY its PDFs & rows are shown/searched.
   const visibleFolderDocs = useMemo(
@@ -450,6 +454,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
 
   React.useEffect(() => {
     setCurrentPage(1);
+    setAllModeRenderLimit(150);
   }, [selectedSubfolder, selectedDoc, typeFilter, submittedSearchTerm]);
 
   const effectivePageSize = pageSize === 0 ? Math.max(1, filteredRows.length) : pageSize;
@@ -457,10 +462,10 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
   const safePage = Math.min(currentPage, totalPages);
 
   const displayedRows = useMemo(() => {
-    if (pageSize === 0) return filteredRows;
+    if (pageSize === 0) return filteredRows.slice(0, allModeRenderLimit);
     const start = (safePage - 1) * pageSize;
     return filteredRows.slice(start, start + pageSize);
-  }, [filteredRows, safePage, pageSize]);
+  }, [filteredRows, safePage, pageSize, allModeRenderLimit]);
 
   // Compute row spans for consecutive rows with identical folder, subfolder, PDF, section, or anusuchi values
   const rowSpans = useMemo(() => {
@@ -819,6 +824,7 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                   cachedDafaMap={cachedDafaMap}
                   cachedPdfSummaries={cachedPdfSummaries}
                   sabdakoshEntries={sabdakoshEntries}
+                  onEnsureSabdakoshLoaded={onEnsureSabdakoshLoaded}
                   onOpenModal={onOpenModal}
                   onOpenPdf={onOpenPdf}
                   onOpenMdSync={onOpenMdSync}
@@ -1060,26 +1066,42 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
                     </div>
                   )}
 
-                  {/* Compact Per-PDF Search Tool (Searches Strictly Inside This PDF Only) */}
-                  <DocumentCardQuickSearch
-                    isAdminOrOwner={isAdminOrOwner}
-                    folderName={folderName}
-                    pdfName={doc.filename}
-                    pdfPath={doc.path}
-                    themeColor={themeColor}
-                    docRows={docRows}
-                    cachedDafaMap={cachedDafaMap}
-                    pdfSummary={
-                      pdfSummaryLookup.byPath.get(doc.path) ||
-                      pdfSummaryLookup.byCanon.get(canonicalPdfKey(doc.filename || doc.path)) ||
-                      null
-                    }
-                    onOpenPdf={onOpenPdf}
-                    onOpenModal={onOpenModal}
-                    onOpenMdSync={onOpenMdSync}
-                    onOpenCompare={onOpenCompare}
-                    onSummarizePdf={onSummarizePdf}
-                  />
+                  {/* Compact Per-PDF Search Tool (Lazy-mounted only when requested on a card) */}
+                  {expandedCardSearchPaths[doc.path] ? (
+                    <DocumentCardQuickSearch
+                      isAdminOrOwner={isAdminOrOwner}
+                      folderName={folderName}
+                      pdfName={doc.filename}
+                      pdfPath={doc.path}
+                      themeColor={themeColor}
+                      docRows={docRows}
+                      cachedDafaMap={cachedDafaMap}
+                      pdfSummary={
+                        pdfSummaryLookup.byPath.get(doc.path) ||
+                        pdfSummaryLookup.byCanon.get(canonicalPdfKey(doc.filename || doc.path)) ||
+                        null
+                      }
+                      onOpenPdf={onOpenPdf}
+                      onOpenModal={onOpenModal}
+                      onOpenMdSync={onOpenMdSync}
+                      onOpenCompare={onOpenCompare}
+                      onSummarizePdf={onSummarizePdf}
+                    />
+                  ) : (
+                    <div className="pt-1" onClick={e => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedCardSearchPaths(prev => ({ ...prev, [doc.path]: true }))
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200/90 bg-white/80 hover:bg-slate-50 text-slate-600 hover:text-indigo-700 text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        title="यस PDF भित्र मात्र दफा, अनुसूची र सारांश खोज्नुहोस्"
+                      >
+                        <Search className="w-3 h-3 text-slate-400" />
+                        <span>यस PDF भित्र खोज्नुहोस्</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-3 pt-2 border-t border-slate-100 flex items-center justify-end gap-1.5" onClick={e => e.stopPropagation()}>
@@ -1729,14 +1751,28 @@ export const UnifiedFolderView: React.FC<UnifiedFolderViewProps> = ({
           {filteredRows.length > 0 && (
             <div className="px-4 py-3 text-xs text-slate-600 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
               <div>
-                देखाउँदै: <strong>{toDevaNum((pageSize === 0 ? 0 : (safePage - 1) * pageSize) + 1)}</strong> देखि <strong>{toDevaNum(pageSize === 0 ? filteredRows.length : Math.min(safePage * pageSize, filteredRows.length))}</strong> सम्म (जम्मा: <strong>{toDevaNum(filteredRows.length)}</strong> रेकर्डहरू)
+                देखाउँदै: <strong>{toDevaNum((pageSize === 0 ? 0 : (safePage - 1) * pageSize) + 1)}</strong> देखि <strong>{toDevaNum(pageSize === 0 ? Math.min(displayedRows.length, filteredRows.length) : Math.min(safePage * pageSize, filteredRows.length))}</strong> सम्म (जम्मा: <strong>{toDevaNum(filteredRows.length)}</strong> रेकर्डहरू)
               </div>
               <div className="flex items-center gap-2 flex-wrap">
+                {pageSize === 0 && displayedRows.length < filteredRows.length && (
+                  <button
+                    type="button"
+                    onClick={() => setAllModeRenderLimit(prev => prev + 150)}
+                    className="px-3 py-1 rounded-md bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold text-xs cursor-pointer transition-colors"
+                  >
+                    थप {toDevaNum(Math.min(150, filteredRows.length - displayedRows.length))} रेकर्ड देखाउनुहोस् (बाँकी {toDevaNum(filteredRows.length - displayedRows.length)})
+                  </button>
+                )}
                 <label className="flex items-center gap-1.5 text-slate-500">
                   <span>प्रति पृष्ठ:</span>
                   <select
                     value={pageSize}
-                    onChange={e => { setPageSize(Number(e.target.value)); setCurrentPage(1); }}
+                    onChange={e => {
+                      const nextSize = Number(e.target.value);
+                      setPageSize(nextSize);
+                      setCurrentPage(1);
+                      setAllModeRenderLimit(150);
+                    }}
                     className="bg-white border border-slate-300 rounded-md px-2 py-1 text-xs font-medium text-slate-800"
                   >
                     <option value={100}>१००</option>

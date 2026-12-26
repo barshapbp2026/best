@@ -32,11 +32,11 @@ import {
   getDisplaySectionId,
   getDisplaySectionTitle,
   getLegalAuthorityRank,
-  getPdfCandidateUrls,
   isAnusuchiRow,
   isLinkingCompendiumFolder,
   rowBelongsToFolder,
 } from './urlUtils';
+import { extractPdfPageTextClient } from './clientPdfPageText';
 import {
   buildDafaSummaryDocId,
   findBestDafaRecordForRow,
@@ -1964,63 +1964,15 @@ function findPdfSummaryRecord(
 
 async function extractPdfPageTextClientOrServer(pdfPath: string, pageNum: number): Promise<string> {
   if (!pdfPath) return '';
-
-  // 1. Try local Express route first (instant when server.ts is active)
   try {
-    const resp = await fetch(
-      `/api/pdf-page-text?path=${encodeURIComponent(pdfPath)}&page=${encodeURIComponent(String(pageNum))}&span=1`
-    );
-    const contentType = resp.headers.get('content-type') || '';
-    if (resp.ok && contentType.includes('application/json')) {
-      const data = await resp.json();
-      const extracted = String(data?.text || '').replace(/\s+/g, ' ').trim();
-      if (extracted.length > 30) {
-        return extracted;
-      }
-    }
-  } catch {
-    // Fallback to browser-side pdfjs extraction below
-  }
-
-  // 2. Fallback: browser-side pdfjs-dist extraction (works on Vercel static CDN with 0 server cost)
-  try {
-    const pdfjsLib = await import('pdfjs-dist');
-    const workerMod = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
-    if (workerMod?.default) {
-      pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
-    }
-    const candidates = getPdfCandidateUrls(pdfPath);
-    for (const url of candidates.slice(0, 2)) {
-      try {
-        const loadingTask = pdfjsLib.getDocument({
-          url,
-          disableAutoFetch: true,
-          disableStream: false,
-          cMapUrl: '/pdfjs/cmaps/',
-          cMapPacked: true,
-          standardFontDataUrl: '/pdfjs/standard_fonts/',
-        });
-        const pdfDoc = await loadingTask.promise;
-        const safePage = Math.max(1, Math.min(pageNum, pdfDoc.numPages || 1));
-        const page = await pdfDoc.getPage(safePage);
-        const content = await page.getTextContent();
-        const text = (content.items || [])
-          .map((it: any) => (typeof it?.str === 'string' ? it.str : ''))
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        await loadingTask.destroy().catch(() => {});
-        if (text.length > 25) {
-          return text;
-        }
-      } catch {
-        // try next candidate URL
-      }
+    const res = await extractPdfPageTextClient(pdfPath, pageNum, 1);
+    const extracted = String(res?.text || '').replace(/\s+/g, ' ').trim();
+    if (extracted.length > 25) {
+      return extracted;
     }
   } catch {
     // non-fatal; caller falls back to portal summaries/rows
   }
-
   return '';
 }
 

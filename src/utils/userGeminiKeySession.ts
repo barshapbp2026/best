@@ -79,10 +79,49 @@ function formatSignInErrorMessage(
   return `Google Sign-In असफल भयो${code ? ` (${code})` : ''}: ${err?.message || 'अज्ञात त्रुटि'}`;
 }
 
+let gsiScriptLoadPromise: Promise<void> | null = null;
+
+function ensureGoogleIdentityScriptLoaded(): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve();
+  }
+  if ((window as any).google?.accounts?.oauth2?.initTokenClient) {
+    return Promise.resolve();
+  }
+  if (!gsiScriptLoadPromise) {
+    gsiScriptLoadPromise = new Promise<void>((resolve, reject) => {
+      const existing = document.querySelector<HTMLScriptElement>(
+        'script[src^="https://accounts.google.com/gsi/client"]'
+      );
+      if (existing) {
+        if ((window as any).google?.accounts?.oauth2?.initTokenClient) {
+          resolve();
+          return;
+        }
+        existing.addEventListener('load', () => resolve(), { once: true });
+        existing.addEventListener('error', () => reject(new Error('GIS load failed')), { once: true });
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = 'https://accounts.google.com/gsi/client';
+      script.async = true;
+      script.defer = true;
+      script.onload = () => resolve();
+      script.onerror = () => {
+        gsiScriptLoadPromise = null;
+        reject(new Error('Google Identity Services script failed to load'));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return gsiScriptLoadPromise;
+}
+
 async function signInWithDirectGoogleOAuth(
   clientId: string,
   options?: { loginHint?: string }
 ): Promise<User> {
+  await ensureGoogleIdentityScriptLoaded().catch(() => null);
   const oauth2 = typeof window !== 'undefined' ? (window as any).google?.accounts?.oauth2 : null;
   if (!clientId || !oauth2 || typeof oauth2.initTokenClient !== 'function') {
     throw Object.assign(new Error('Google Identity Services not ready'), { code: 'gis/unavailable' });

@@ -5,7 +5,10 @@ import { pipeline, env } from '@huggingface/transformers';
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 if (env.backends?.onnx?.wasm) {
-  // Strictly throttle WASM worker to 1 thread and disable proxy worker so low- and mid-range phones never freeze
+  // Strictly throttle WASM worker to 1 thread and disable proxy worker so low- and mid-range phones never freeze.
+  // Load WASM from CDN so dist/ stays safely under Cloudflare Pages' 25 MiB per-file limit.
+  env.backends.onnx.wasm.wasmPaths =
+    'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.0-dev.20260914-8d85527a0/dist/';
   env.backends.onnx.wasm.numThreads = 1;
   env.backends.onnx.wasm.proxy = false;
 }

@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
@@ -22,7 +23,9 @@ const SERVICE_DIR =
       ? path.dirname(fileURLToPath(import.meta.url))
       : process.cwd();
 const PROJECT_ROOT = path.resolve(SERVICE_DIR, '../..');
-const WATCH_DIR = path.resolve(PROJECT_ROOT, 'submissions_pending');
+const WATCH_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'any-pdf-official-watch')
+  : path.resolve(PROJECT_ROOT, 'submissions_pending');
 const WATCH_STATE_FILE = path.resolve(WATCH_DIR, 'official_pdf_watch.json');
 
 interface OfficialAgencyConfig {

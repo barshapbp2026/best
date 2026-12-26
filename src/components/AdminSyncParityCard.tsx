@@ -1,7 +1,8 @@
 import React, { useState, useCallback } from 'react';
 import { RefreshCw, CheckCircle2, AlertTriangle, Database, GitBranch, Cloud, ShieldCheck } from 'lucide-react';
 import { collection, getCountFromServer, query, where } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
+import { db } from '../firebaseDb';
 import { safeFetchJson } from '../utils/safeFetchJson';
 import { toDevaDigits } from '../utils/summaryCoverage';
 

@@ -7,6 +7,7 @@ import type {
   StoredPdfSummaryRecord,
   UpdafaSummaryItem,
 } from '../types.js';
+import { repairNepaliOcrTitle } from './nepaliOcrTitleRepair.js';
 import {
   buildDafaSummaryDocId,
   buildPdfSummaryDocId,
@@ -581,6 +582,10 @@ export function sanitizeDafaSummaryItem<T extends DafaSummaryItem>(item: T): T {
   const mergedKeyObligations = mergeUniqueObligations(baseKeyObligations, numericKeyExtras, 8);
   const out = {
     ...item,
+    ...(item.titleName ? { titleName: repairNepaliOcrTitle(item.titleName) || item.titleName } : {}),
+    ...(item.anusuchiTitle
+      ? { anusuchiTitle: repairNepaliOcrTitle(item.anusuchiTitle) || item.anusuchiTitle }
+      : {}),
     summaryNepali: cleanSummaryNepali,
     keyObligations: mergedKeyObligations,
     ...(sanitizedUpdafaSummary !== undefined ? { updafaSummary: sanitizedUpdafaSummary } : {}),

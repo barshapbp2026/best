@@ -88,6 +88,7 @@ interface FolderQuickSearchProps {
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
   sabdakoshEntries?: SabdakoshEntry[];
+  onEnsureSabdakoshLoaded?: () => void;
   onOpenModal: (row: LegalRow, contextList?: LegalRow[]) => void;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
   onOpenMdSync?: (filename: string, page?: string) => void;
@@ -249,6 +250,7 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
   cachedDafaMap,
   cachedPdfSummaries,
   sabdakoshEntries = [],
+  onEnsureSabdakoshLoaded,
   onOpenModal,
   onOpenPdf,
   onOpenMdSync,
@@ -655,6 +657,10 @@ export const FolderQuickSearch: React.FC<FolderQuickSearchProps> = ({
       }
     } else {
       setAiError('');
+    }
+
+    if (nextFilter === 'sabdartha' && sabdakoshEntries.length === 0) {
+      onEnsureSabdakoshLoaded?.();
     }
 
     startFilterTransition(() => {

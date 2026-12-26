@@ -10,7 +10,8 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
+import { db } from '../firebaseDb';
 import type { PdfSubmissionRecord, PdfSubmissionType } from '../types';
 import {
   handleFirestoreError,

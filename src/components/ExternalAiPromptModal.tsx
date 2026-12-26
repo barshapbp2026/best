@@ -353,7 +353,7 @@ ${sourceLine}${inventoryLine}${chunkInfoLine}
 ]
 
 नियमहरू:
-१. सबै शीर्षक र अंक सम्भव भएसम्म नेपाली देवनागरीमा (०-९) राख्नुहोस्।
+१. सबै शीर्षक र अंक शुद्ध नेपाली देवनागरी युनिकोडमा (०-९) राख्नुहोस् — मूल PDF मा OCR वा Font त्रुटि (जस्तै: "इन्टिथसीप गिुथ पिे", "पररिाषा", "सभबन्िी") देखिएमा त्यसलाई अनिवार्य सच्याएर शुद्ध title_name दिनुहोस्।
 २. हरेक अनुसूचीलाई छुट्टै object बनाउनुहोस् र type मा "अनुसूची" लेख्नुहोस्।
 ३. बीचमा कुनै पनि ${sectionNoun} वा ${subclauseNoun} नछोडी सम्पूर्ण सूची पूरा दिनुहोस्।${summaryRules}${extraLine}`;
   };
@@ -435,6 +435,7 @@ ${sourceLine}${invLine}${chunkHeaderLine}${hintBlock}
   {
     "docId": "माथिको सूचीबाट हुबहु docId",
     "sectionId": "${sectionNoun} वा अनुसूची नं. (जस्तै: १.)",
+    "titleName": "सफा शुद्ध नेपाली शीर्षक (OCR त्रुटि भए अनिवार्य सच्याउनुहोस्)",
     "updafaSummary": "• ${subclauseNoun} (१): ...\n• ${subclauseNoun} (२): ... (छुट्टै ${subclauseNoun} नभए 'यस ${sectionNoun}मा छुट्टै ${subclauseNoun} छैन — एकल प्रावधान।' उल्लेख गर्नुहोस्)",
     "updafaItems": [
       {
@@ -456,7 +457,8 @@ ${sourceLine}${invLine}${chunkHeaderLine}${hintBlock}
 कडा नियमहरू:
 १. सूचीमा जति वटा ${subclauseNoun} [(१), (२), (३)...] उल्लेख छन् वा PDF मा जति वटा छन् — प्रत्येकको छुट्टाछुट्टै वस्तु "updafaItems" भित्र अनिवार्य लेख्नुहोस्; केवल (१) मात्र लेखेर (२), (३)... कहिल्यै नछोड्नुहोस्।
 २. एकल अनुच्छेद वा अनुसूची भए "updafaSummary": "यस ${sectionNoun}मा छुट्टै ${subclauseNoun} छैन — एकल प्रावधान।" र "updafaItems": [{"label": "मूल प्रावधान", "title": "एकल व्यवस्था", "summaryNepali": "पूर्ण सार...", "obligations": [...]}] राख्नुहोस्।
-३. यस भागका सबै ${toDevaDigits(targetRows.length)}/${toDevaDigits(targetRows.length)} वटै वस्तु एउटै पूरा JSON Array (\`\`\`json ... \`\`\`) वा डाउनलोड गर्न मिल्ने \`.json\` फाइलमा दिनुहोस् — बीचमा "अर्को भाग पठाऊँ कि?" भनी नरोक्नुहोस्।${extraLine}`;
+३. यदि सूचीको शीर्षकमा OCR वा Font त्रुटि (जस्तै: "इन्टिथसीप गिुथ पिे", "पररिाषा") छ भने त्यसलाई शुद्ध नेपालीमा सच्याएर "titleName" मा पठाउनुहोस् — त्यो सिधै १०-स्तम्भ तालिकामा स्वतः सिंक हुन्छ।
+४. यस भागका सबै ${toDevaDigits(targetRows.length)}/${toDevaDigits(targetRows.length)} वटै वस्तु एउटै पूरा JSON Array (\`\`\`json ... \`\`\`) वा डाउनलोड गर्न मिल्ने \`.json\` फाइलमा दिनुहोस् — बीचमा "अर्को भाग पठाऊँ कि?" भनी नरोक्नुहोस्।${extraLine}`;
       }
 
       return buildJsonWithSubclausePrompt(docLabel, folderLine, sourceLine, extraLine, true);
@@ -921,10 +923,17 @@ ${sourceLine}
             ? rawItem.subclauses
             : [];
 
+          const singleUpdTitle =
+            incomingUpdafaItems.length === 1
+              ? String(incomingUpdafaItems[0]?.title || '')
+              : existingRec?.updafaItems?.length === 1
+              ? String(existingRec.updafaItems[0]?.title || '')
+              : '';
           const cleanTitleName = pickBestCleanTitle({
             incomingTitle: rawTitleName,
             existingSummaryTitle: existingRec?.titleName,
             existingRowTitle: matchedRow?.title_name,
+            fallbackUpdafaTitle: singleUpdTitle,
           });
           const rawAnuTitleInput = String(rawItem?.anusuchiTitle || rawItem?.anusuchi_title || '').trim();
           const cleanAnuTitle = pickBestCleanTitle({

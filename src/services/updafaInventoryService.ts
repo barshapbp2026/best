@@ -15,6 +15,7 @@ import { convertPreetiPageToUnicode, isLikelyPreetiText } from './preetiToUnicod
 import { readRepoLiveState } from './pdfSubmissionServer.js';
 import {
   readAllSummariesFromTurso,
+  readFallbackJsonFromGitHubOrLocal,
   readUpdafaInventoryFromTurso,
   upsertUpdafaInventoryToTursoAndGitHub,
 } from './tursoGitHubStore.js';
@@ -369,12 +370,21 @@ export async function loadMergedLiveDocsAndRows(): Promise<{
   documents: DocumentSummary[];
   allRows: LegalRow[];
 }> {
-  const baseDocs: DocumentSummary[] = fs.existsSync(BASE_DOCUMENTS_SUMMARY_FILE)
-    ? (JSON.parse(fs.readFileSync(BASE_DOCUMENTS_SUMMARY_FILE, 'utf8')) as DocumentSummary[])
-    : [];
-  const baseRows: LegalRow[] = fs.existsSync(BASE_ALL_ROWS_FILE)
-    ? (JSON.parse(fs.readFileSync(BASE_ALL_ROWS_FILE, 'utf8')) as LegalRow[])
-    : [];
+  let baseDocs: DocumentSummary[] = [];
+  if (fs.existsSync(BASE_DOCUMENTS_SUMMARY_FILE)) {
+    baseDocs = JSON.parse(fs.readFileSync(BASE_DOCUMENTS_SUMMARY_FILE, 'utf8')) as DocumentSummary[];
+  } else {
+    const ghDocs = await readFallbackJsonFromGitHubOrLocal<DocumentSummary[]>('src/data/documents_summary.json');
+    if (Array.isArray(ghDocs)) baseDocs = ghDocs;
+  }
+
+  let baseRows: LegalRow[] = [];
+  if (fs.existsSync(BASE_ALL_ROWS_FILE)) {
+    baseRows = JSON.parse(fs.readFileSync(BASE_ALL_ROWS_FILE, 'utf8')) as LegalRow[];
+  } else {
+    const ghRows = await readFallbackJsonFromGitHubOrLocal<LegalRow[]>('src/data/all_rows.json');
+    if (Array.isArray(ghRows)) baseRows = ghRows;
+  }
 
   let liveState: Awaited<ReturnType<typeof readRepoLiveState>> | null = null;
   try {

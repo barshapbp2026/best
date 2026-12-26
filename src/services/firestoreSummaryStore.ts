@@ -11,7 +11,8 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db } from '../firebase';
+import { auth } from '../firebase';
+import { db } from '../firebaseDb';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   DafaSummaryItem,

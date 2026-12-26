@@ -72,7 +72,16 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
     return DESKTOP_HORIZONTAL_CONFIG;
   }, [isDesktop, slot]);
 
+  const externalAdHostUrl = String((import.meta as any).env?.VITE_AD_HOST_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const externalBannerSrc = useMemo(() => {
+    if (!externalAdHostUrl || !/^https?:\/\//i.test(externalAdHostUrl)) return '';
+    return `${externalAdHostUrl}/banner.html?key=${encodeURIComponent(config.key)}`;
+  }, [externalAdHostUrl, config.key]);
+
   const srcDoc = useMemo(() => {
+    if (externalBannerSrc) return '';
     return `<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -104,7 +113,7 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
     <script data-cfasync="false" src="https://bauval.org/22/${config.key}"></script>
   </body>
 </html>`;
-  }, [config]);
+  }, [config, externalBannerSrc]);
 
   return (
     <aside
@@ -117,13 +126,14 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
       </span>
       <div className="max-w-full overflow-x-auto flex items-center justify-center">
         <iframe
-          key={`${slot}-${config.key}-${config.width}x${config.height}`}
+          key={`${slot}-${config.key}-${config.width}x${config.height}-${externalBannerSrc ? 'ext' : 'inline'}`}
           title={`Adsterra ${slot} banner`}
-          srcDoc={srcDoc}
+          {...(externalBannerSrc ? { src: externalBannerSrc } : { srcDoc })}
           width={config.width}
           height={config.height}
           scrolling="no"
-          loading="lazy"
+          loading={slot === 'header' ? 'eager' : 'lazy'}
+          referrerPolicy="no-referrer-when-downgrade"
           sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
           className={`${config.sizeClass} border-0 overflow-hidden block shrink-0 bg-transparent`}
         />
