@@ -37,6 +37,32 @@ const DESKTOP_SIDEBAR_CONFIG: BannerConfig = {
   sizeClass: 'w-[160px] h-[600px]',
 };
 
+const PAGES_DEV_MOBILE_BANNER_CONFIG: BannerConfig = {
+  key: '367d948ea1b8ff4014d8464e8dae13e3',
+  width: 300,
+  height: 250,
+  sizeClass: 'w-[300px] h-[250px]',
+};
+
+const PAGES_DEV_DESKTOP_HORIZONTAL_CONFIG: BannerConfig = {
+  key: 'da70d0827fcd7135e4aaa235dc0ca859',
+  width: 728,
+  height: 90,
+  sizeClass: 'w-[728px] h-[90px]',
+};
+
+const PAGES_DEV_DESKTOP_SIDEBAR_CONFIG: BannerConfig = {
+  key: '80d1e7fbb7e89dae6036601b53b41547',
+  width: 160,
+  height: 600,
+  sizeClass: 'w-[160px] h-[600px]',
+};
+
+function isPagesDevHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  return /(?:^|\.)pages\.dev$/i.test(window.location.hostname || '');
+}
+
 function getInitialIsDesktop(): boolean {
   if (typeof window === 'undefined') return true;
   return window.innerWidth >= DESKTOP_BREAKPOINT_PX;
@@ -67,9 +93,10 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
   }, []);
 
   const config: BannerConfig = useMemo(() => {
-    if (!isDesktop) return MOBILE_BANNER_CONFIG;
-    if (slot === 'sidebar') return DESKTOP_SIDEBAR_CONFIG;
-    return DESKTOP_HORIZONTAL_CONFIG;
+    const pagesDev = isPagesDevHost();
+    if (!isDesktop) return pagesDev ? PAGES_DEV_MOBILE_BANNER_CONFIG : MOBILE_BANNER_CONFIG;
+    if (slot === 'sidebar') return pagesDev ? PAGES_DEV_DESKTOP_SIDEBAR_CONFIG : DESKTOP_SIDEBAR_CONFIG;
+    return pagesDev ? PAGES_DEV_DESKTOP_HORIZONTAL_CONFIG : DESKTOP_HORIZONTAL_CONFIG;
   }, [isDesktop, slot]);
 
   const externalAdHostUrl = String((import.meta as any).env?.VITE_AD_HOST_URL || '')

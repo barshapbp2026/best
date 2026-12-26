@@ -1,7 +1,17 @@
 import React, { useEffect, useRef } from 'react';
 
-const NATIVE_CONTAINER_ID = 'container-84108699ef255177447a4c271b0f85ed';
-const NATIVE_SCRIPT_URL = 'https://bauval.org/21/84108699ef255177447a4c271b0f85ed';
+const DEFAULT_NATIVE_KEY = '84108699ef255177447a4c271b0f85ed';
+const PAGES_DEV_NATIVE_KEY = 'd62fd742c346dbaa821da594b1089829';
+
+function getNativeAdConfig() {
+  const isPagesDev =
+    typeof window !== 'undefined' && /(?:^|\.)pages\.dev$/i.test(window.location.hostname || '');
+  const key = isPagesDev ? PAGES_DEV_NATIVE_KEY : DEFAULT_NATIVE_KEY;
+  return {
+    containerId: `container-${key}`,
+    scriptUrl: `https://bauval.org/21/${key}`,
+  };
+}
 
 interface AdsterraNativeBannerProps {
   className?: string;
@@ -11,6 +21,7 @@ export const AdsterraNativeBanner: React.FC<AdsterraNativeBannerProps> = ({
   className = '',
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const { containerId: NATIVE_CONTAINER_ID, scriptUrl: NATIVE_SCRIPT_URL } = getNativeAdConfig();
 
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;

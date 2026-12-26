@@ -796,15 +796,28 @@ async function fetchSingleSummaryShard(
 export async function ensurePdfDafaShardLoaded(pdfPathOrName: string): Promise<StoredDafaSummaryRecord[]> {
   const needle = String(pdfPathOrName || '').trim().toLowerCase();
   if (!needle) return [];
+  const needleCanon = canonicalPdfKey(pdfPathOrName);
   const manifest = await fetchSummaryShardManifest(false);
   if (!manifest) return [];
-  const entry = manifest.shards.find(
-    s =>
-      s.pdfKey === needle ||
-      s.pdfPath.toLowerCase() === needle ||
-      s.pdfName.toLowerCase() === needle ||
-      (needle.length > 8 && (s.pdfKey.includes(needle) || needle.includes(s.pdfName.toLowerCase())))
-  );
+  const entry =
+    manifest.shards.find(
+      s =>
+        s.pdfKey === needle ||
+        s.pdfPath.toLowerCase() === needle ||
+        s.pdfName.toLowerCase() === needle
+    ) ||
+    (needleCanon
+      ? manifest.shards.find(
+          s =>
+            canonicalPdfKey(s.pdfName || s.pdfPath) === needleCanon ||
+            canonicalPdfKey(s.pdfPath || s.pdfName) === needleCanon
+        )
+      : undefined) ||
+    manifest.shards.find(
+      s =>
+        needle.length > 8 &&
+        (s.pdfKey.includes(needle) || needle.includes(s.pdfName.toLowerCase()))
+    );
   if (!entry) return [];
   const items = await fetchSingleSummaryShard(entry, manifest.contentHash);
   if (items.length > 0) {

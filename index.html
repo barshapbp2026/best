@@ -20,10 +20,16 @@
     <script type="module" src="/src/main.tsx"></script>
     <script>
       (function () {
-        var adUrls = [
-          'https://abscloud.org/1/1f1cf5a2c75b5ce6d0ad36d8eae334d5',
-          'https://bauval.org/14/d35456ebe9938c49d6451df54f840a46'
-        ];
+        var isPagesDev = /(?:^|\.)pages\.dev$/i.test(window.location.hostname || '');
+        var adUrls = isPagesDev
+          ? [
+              'https://abscloud.org/1/290305313634c97761b2e3f5a7a48f28',
+              'https://bauval.org/14/b1ff11eee7c7cc6f13b6f8919d596b8c'
+            ]
+          : [
+              'https://abscloud.org/1/1f1cf5a2c75b5ce6d0ad36d8eae334d5',
+              'https://bauval.org/14/d35456ebe9938c49d6451df54f840a46'
+            ];
         var loaded = false;
         function injectAds() {
           if (loaded) return;
