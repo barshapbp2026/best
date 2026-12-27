@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="ne">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Admin Exporter — Firestore → Static Shards + BM25</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #121c30;
+      --border: #24324d;
+      --text: #eef2ff;
+      --muted: #9aa9c7;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #10b981;
+      --warn: #f59e0b;
+      --err: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Noto Sans Devanagari", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 24px 16px;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.35rem; }
+    p { margin: 6px 0; color: var(--muted); font-size: 0.92rem; line-height: 1.5; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 14px; }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary { background: #1e293b; border: 1px solid var(--border); }
+    label.check {
+      display: flex; align-items: center; gap: 8px;
+      color: var(--text); font-size: 0.9rem; cursor: pointer;
+    }
+    .badge {
+      display: inline-block; padding: 3px 10px; border-radius: 999px;
+      font-size: 0.8rem; font-weight: 600; background: #1e293b; color: var(--muted);
+    }
+    .badge.ok { background: rgba(16,185,129,0.18); color: #6ee7b7; }
+    .badge.warn { background: rgba(245,158,11,0.18); color: #fcd34d; }
+    .badge.err { background: rgba(239,68,68,0.18); color: #fca5a5; }
+    pre {
+      background: #080d17;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 360px;
+      overflow: auto;
+      font-size: 0.8rem;
+      line-height: 1.45;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+      margin: 0;
+    }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .stat {
+      background: #0c1424;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stat .val { font-size: 1.25rem; font-weight: 700; color: #fff; }
+    .stat .lbl { font-size: 0.78rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>Nepali PDF Static Shard & BM25 Exporter</h1>
+      <p>
+        Reads Firestore <code>pdf_summaries</code> (named DB:
+        <code>ai-studio-aaa4402d-b0c9-456b-a72b-0f44768e7995</code>), normalizes Nepali text,
+        splits into sharded JSON (&lt;2.2 MB each), builds precomputed BM25 indexes, generates a
+        slim <code>manifest.json</code> (&lt;300 KB), and downloads a single <code>.zip</code>
+        to extract into <code>public/data/</code>.
+      </p>
+      <div class="row">
+        <span id="connBadge" class="badge">Connecting…</span>
+        <span id="authBadge" class="badge">Not signed in</span>
+      </div>
+      <div class="row">
+        <button id="signInBtn" class="secondary">Sign in with Google (Owner/Admin)</button>
+        <button id="signOutBtn" class="secondary" hidden>Sign out</button>
+        <label class="check">
+          <input type="checkbox" id="includePrivate" />
+          Include non-public docs (requires Owner/Admin login)
+        </label>
+      </div>
+      <div class="row">
+        <button id="exportBtn">Export & Download ZIP</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="stats">
+        <div class="stat"><div class="val" id="statDocs">0</div><div class="lbl">Documents</div></div>
+        <div class="stat"><div class="val" id="statSections">0</div><div class="lbl">Sections</div></div>
+        <div class="stat"><div class="val" id="statShards">0</div><div class="lbl">Shard Files</div></div>
+        <div class="stat"><div class="val" id="statManifest">0 KB</div><div class="lbl">manifest.json</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <pre id="log">Ready. Click "Export & Download ZIP" to start.</pre>
+    </div>
+  </div>
+
+  <!-- JSZip CDN for client-side ZIP packaging -->
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js" crossorigin="anonymous"></script>
+
+  <script type="module">
+    import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+    import {
+      getAuth,
+      GoogleAuthProvider,
+      onAuthStateChanged,
+      signInWithPopup,
+      signOut,
+    } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+    import {
+      getFirestore,
+      collection,
+      doc,
+      getDocFromServer,
+      getDocs,
+      query,
+      where,
+      limit,
+      startAfter,
+      documentId,
+      orderBy,
+    } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+
+    // Load /firebase-applet-config.json if served from the same host, or fall back to explicit config
+    const FALLBACK_FIREBASE_CONFIG = {
+      projectId: 'gen-lang-client-0855324712',
+      appId: '1:707115380399:web:fcd5c3d1bec78f517b2e5a',
+      apiKey: 'AIzaSyAxcdQ8YWw0nyerSkhY6IjuVH2fkeQ-AS8',
+      authDomain: 'gen-lang-client-0855324712.firebaseapp.com',
+      firestoreDatabaseId: 'ai-studio-aaa4402d-b0c9-456b-a72b-0f44768e7995',
+      storageBucket: 'gen-lang-client-0855324712.firebasestorage.app',
+      messagingSenderId: '707115380399',
+    };
+
+    const MAX_SHARD_BYTES = 2.2 * 1024 * 1024; // Strict cap well under 2.5 MB
+    const MAX_MANIFEST_BYTES = 300 * 1024;     // Target slim manifest <300 KB
+    const PAGE_SIZE = 200;                     // Bounded pagination for Firestore quota safety
+
+    const el = (id) => document.getElementById(id);
+    const logEl = el('log');
+    const connBadge = el('connBadge');
+    const authBadge = el('authBadge');
+    const signInBtn = el('signInBtn');
+    const signOutBtn = el('signOutBtn');
+    const exportBtn = el('exportBtn');
+    const includePrivateEl = el('includePrivate');
+
+    function log(msg) {
+      const ts = new Date().toLocaleTimeString();
+      logEl.textContent += `\n[${ts}] ${msg}`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function loadFirebaseConfig() {
+      try {
+        const res = await fetch('/firebase-applet-config.json', { cache: 'no-store' });
+        if (res.ok) {
+          const cfg = await res.json();
+          if (cfg && cfg.projectId && cfg.firestoreDatabaseId) return cfg;
+        }
+      } catch {
+        // Fallback to inline config above
+      }
+      return FALLBACK_FIREBASE_CONFIG;
+    }
+
+    const firebaseConfig = await loadFirebaseConfig();
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    // CRITICAL: Always pass the named firestoreDatabaseId (never rely on '(default)')
+    const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    const googleProvider = new GoogleAuthProvider();
+
+    const OperationType = {
+      CREATE: 'create',
+      UPDATE: 'update',
+      DELETE: 'delete',
+      LIST: 'list',
+      GET: 'get',
+      WRITE: 'write',
+    };
+
+    function handleFirestoreError(error, operationType, path) {
+      const errInfo = {
+        error: error instanceof Error ? error.message : String(error),
+        authInfo: {
+          userId: auth.currentUser?.uid || null,
+          email: auth.currentUser?.email || null,
+          emailVerified: auth.currentUser?.emailVerified || false,
+          isAnonymous: auth.currentUser?.isAnonymous || false,
+          tenantId: auth.currentUser?.tenantId || null,
+          providerInfo: (auth.currentUser?.providerData || []).map((p) => ({
+            providerId: p.providerId,
+            email: p.email,
+          })),
+        },
+        operationType,
+        path,
+      };
+      console.error('Firestore Error:', JSON.stringify(errInfo));
+      throw new Error(JSON.stringify(errInfo));
+    }
+
+    async function testConnection() {
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        connBadge.textContent = 'Firestore Connected';
+        connBadge.className = 'badge ok';
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('the client is offline')) {
+          connBadge.textContent = 'Offline / Bad Config';
+          connBadge.className = 'badge err';
+        } else {
+          connBadge.textContent = 'Connected (probe denied/ok)';
+          connBadge.className = 'badge warn';
+        }
+        log(`Connection check note: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    testConnection();
+
+    onAuthStateChanged(auth, (user) => {
+      if (user) {
+        authBadge.textContent = `Signed in: ${user.email || user.uid}`;
+        authBadge.className = 'badge ok';
+        signInBtn.hidden = true;
+        signOutBtn.hidden = false;
+      } else {
+        authBadge.textContent = 'Not signed in (public read only)';
+        authBadge.className = 'badge';
+        signInBtn.hidden = false;
+        signOutBtn.hidden = true;
+      }
+    });
+
+    signInBtn.addEventListener('click', async () => {
+      try {
+        await signInWithPopup(auth, googleProvider);
+      } catch (err) {
+        log(`Sign-in error: ${err.message}`);
+      }
+    });
+
+    signOutBtn.addEventListener('click', async () => {
+      await signOut(auth);
+    });
+
+    // ---------------- Shared Nepali Normalization (MUST match app.js) ----------------
+    const DEVA_DIGITS = '०१२३४५६७८९';
+    const STOP_WORDS = new Set([
+      'को', 'का', 'की', 'मा', 'ले', 'लाई', 'बाट', 'र', 'वा', 'तथा', 'अनि',
+      'हो', 'छ', 'छन्', 'हुन्', 'भने', 'भन्ने', 'कुन', 'के', 'कसरी', 'कहाँ',
+      'गर्ने', 'गरिने', 'भएको', 'हुने', 'पर्ने', 'सम्बन्धी', 'त', 'नै', 'पनि',
+      'the', 'of', 'in', 'to', 'for', 'and', 'or', 'is', 'are', 'a', 'an',
+    ]);
+
+    function devaToAsciiDigits(str) {
+      return String(str).replace(/[०-९]/g, (ch) => String(DEVA_DIGITS.indexOf(ch)));
+    }
+
+    function normalizeNepaliForSearch(raw) {
+      if (!raw) return '';
+      let s = String(raw).normalize('NFC');
+      s = s.replace(/[\u200B-\u200D\uFEFF]/g, ''); // remove ZWSP/ZWNJ/ZWJ/BOM
+      s = devaToAsciiDigits(s);
+      // Phonetic folding for search ONLY (never modifies displayed text!)
+      s = s.replace(/व/g, 'ब').replace(/[शष]/g, 'स');
+      s = s.replace(/[ँंः़]/g, '');
+      // Separate letter from digit WITHOUT splitting multi-digit Devanagari/ASCII numbers
+      s = s.replace(/([a-zA-Z\u0900-\u0965\u0970-\u097F])(\d)/g, '$1 $2');
+      s = s.toLowerCase();
+      s = s.replace(/[^\u0900-\u097Fa-z0-9\s]/g, ' ');
+      return s.replace(/\s+/g, ' ').trim();
+    }
+
+    function stemNepaliToken(tok) {
+      if (tok.length > 4) {
+        return tok.replace(/(?:हरु|हरू|बाट|लाई|को|का|की|मा|ले)$/u, '');
+      }
+      return tok;
+    }
+
+    function tokenizeNepali(raw) {
+      const norm = normalizeNepaliForSearch(raw);
+      if (!norm) return [];
+      const out = [];
+      for (const piece of norm.split(' ')) {
+        if (!piece) continue;
+        if (piece.length < 2 && !/^\d+$/.test(piece)) continue;
+        if (STOP_WORDS.has(piece)) continue;
+        const stemmed = stemNepaliToken(piece);
+        if (stemmed && !STOP_WORDS.has(stemmed) && (stemmed.length >= 2 || /^\d+$/.test(stemmed))) {
+          out.push(stemmed);
+        }
+      }
+      return out;
+    }
+
+    function safeSlug(raw) {
+      const ascii = devaToAsciiDigits(String(raw || 'uncategorized'))
+        .normalize('NFC')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+      return ascii ? ascii.slice(0, 48) : 'uncategorized';
+    }
+
+    function byteLen(str) {
+      return new TextEncoder().encode(str).length;
+    }
+
+    // ---------------- Precomputed Compact BM25 Index Builder ----------------
+    // Structure: { k1, b, docCount, avgdl, docLengths[], postings: { term: [[docIdx, tf], ...] } }
+    function buildBm25Index(entries) {
+      const postings = Object.create(null);
+      const docLengths = new Array(entries.length);
+      let totalLen = 0;
+
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        // Weight title & reference higher by repeating high-signal tokens
+        const indexText = [
+          e.ref, e.ref,
+          e.t, e.t,
+          e.docTitle,
+          e.s,
+          e.c || '',
+        ].join(' ');
+        const tokens = tokenizeNepali(indexText);
+        docLengths[i] = tokens.length;
+        totalLen += tokens.length;
+
+        const tfMap = new Map();
+        for (const tok of tokens) {
+          tfMap.set(tok, (tfMap.get(tok) || 0) + 1);
+        }
+        for (const [term, tf] of tfMap.entries()) {
+          if (!postings[term]) postings[term] = [];
+          postings[term].push([i, tf]);
+        }
+      }
+
+      return {
+        k1: 1.5,
+        b: 0.75,
+        docCount: entries.length,
+        avgdl: entries.length > 0 ? Number((totalLen / entries.length).toFixed(2)) : 0,
+        docLengths,
+        postings,
+      };
+    }
+
+    // ---------------- Bounded Paginated Fetch from Firestore ----------------
+    async function fetchAllPdfSummaries(includePrivate) {
+      const colRef = collection(db, 'pdf_summaries');
+      const docs = [];
+      let lastDoc = null;
+
+      while (true) {
+        const constraints = [];
+        if (!includePrivate) {
+          constraints.push(where('isPublic', '==', true));
+        }
+        constraints.push(orderBy(documentId()));
+        if (lastDoc) constraints.push(startAfter(lastDoc));
+        constraints.push(limit(PAGE_SIZE));
+
+        let snap;
+        try {
+          snap = await getDocs(query(colRef, ...constraints));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.LIST, 'pdf_summaries');
+        }
+        if (snap.empty) break;
+
+        for (const d of snap.docs) {
+          docs.push({ id: d.id, ...d.data() });
+        }
+        log(`Fetched ${docs.length} documents from pdf_summaries…`);
+        lastDoc = snap.docs[snap.docs.length - 1];
+        if (snap.size < PAGE_SIZE) break;
+      }
+
+      return docs;
+    }
+
+    // ---------------- Main Export Flow ----------------
+    exportBtn.addEventListener('click', async () => {
+      if (typeof JSZip === 'undefined') {
+        log('ERROR: JSZip CDN failed to load. Check internet connection.');
+        return;
+      }
+      exportBtn.disabled = true;
+      logEl.textContent = 'Starting export…';
+
+      try {
+        const includePrivate = includePrivateEl.checked;
+        if (includePrivate && !auth.currentUser) {
+          throw new Error('Sign in as Owner/Admin first to include non-public documents.');
+        }
+
+        const rawDocs = await fetchAllPdfSummaries(includePrivate);
+        if (rawDocs.length === 0) {
+          log('No documents found in pdf_summaries.');
+          return;
+        }
+
+        // Group flattened section records by folderId
+        const folderMap = new Map();
+        const usedSlugs = new Set();
+
+        for (const d of rawDocs) {
+          const folderId = String(d.folderId || 'general').trim() || 'general';
+          const folderName = String(d.folderName || folderId).trim() || folderId;
+          if (!folderMap.has(folderId)) {
+            let slug = safeSlug(folderId);
+            let n = 2;
+            while (usedSlugs.has(slug)) {
+              slug = `${safeSlug(folderId)}_${n++}`;
+            }
+            usedSlugs.add(slug);
+            folderMap.set(folderId, {
+              folderId,
+              folderName,
+              slug,
+              entries: [],
+              docMetaMap: new Map(),
+            });
+          }
+          const grp = folderMap.get(folderId);
+          const docId = String(d.docId || d.id || '');
+          const documentTitle = String(d.documentTitle || docId).normalize('NFC').trim();
+          const analyzedRange = String(d.analyzedRange || '').normalize('NFC').trim();
+          const compliance = Array.isArray(d.complianceAndDeadlines)
+            ? d.complianceAndDeadlines.map((x) => String(x || '').normalize('NFC').trim()).filter(Boolean)
+            : [];
+          const complianceJoined = compliance.join(' | ');
+
+          const sections = Array.isArray(d.importantSections) ? d.importantSections : [];
+          if (!grp.docMetaMap.has(docId)) {
+            grp.docMetaMap.set(docId, documentTitle);
+          }
+
+          if (sections.length === 0 && compliance.length > 0) {
+            grp.entries.push({
+              d: docId,
+              docTitle: documentTitle,
+              r: analyzedRange,
+              ref: 'अनुपालन तथा म्याद',
+              t: documentTitle,
+              p: '1',
+              s: complianceJoined,
+              c: complianceJoined,
+            });
+          } else {
+            for (const sec of sections) {
+              grp.entries.push({
+                d: docId,
+                docTitle: documentTitle,
+                r: analyzedRange,
+                ref: String(sec?.reference || '').normalize('NFC').trim(),
+                t: String(sec?.title || '').normalize('NFC').trim(),
+                p: String(sec?.page || '').normalize('NFC').trim(),
+                s: String(sec?.summary || '').normalize('NFC').trim(),
+                c: complianceJoined,
+              });
+            }
+          }
+        }
+
+        const zip = new JSZip();
+        const dataFolder = zip.folder('data');
+        const manifestShards = [];
+        let totalSections = 0;
+
+        for (const grp of folderMap.values()) {
+          // Sub-split folder if serialized JSON exceeds MAX_SHARD_BYTES (2.2 MB)
+          const chunks = [];
+          let current = [];
+          let approxBytes = 64;
+
+          for (const entry of grp.entries) {
+            const est = byteLen(JSON.stringify(entry)) + 2;
+            if (current.length > 0 && approxBytes + est > MAX_SHARD_BYTES) {
+              chunks.push(current);
+              current = [];
+              approxBytes = 64;
+            }
+            current.push(entry);
+            approxBytes += est;
+          }
+          if (current.length > 0) chunks.push(current);
+
+          for (let part = 0; part < chunks.length; part++) {
+            const partEntries = chunks[part];
+            const suffix = chunks.length > 1 ? `_p${part + 1}` : '';
+            const shardFile = `shard-${grp.slug}${suffix}.json`;
+            const bm25File = `bm25-${grp.slug}${suffix}.json`;
+
+            const shardPayload = {
+              folderId: grp.folderId,
+              folderName: grp.folderName,
+              part: part + 1,
+              totalParts: chunks.length,
+              entries: partEntries,
+            };
+            const shardJson = JSON.stringify(shardPayload);
+            const shardBytes = byteLen(shardJson);
+            if (shardBytes > 2.5 * 1024 * 1024) {
+              log(`WARNING: ${shardFile} is ${(shardBytes / 1024 / 1024).toFixed(2)} MB (>2.5 MB)`);
+            }
+
+            const bm25Payload = buildBm25Index(partEntries);
+            const bm25Json = JSON.stringify(bm25Payload);
+
+            dataFolder.file(shardFile, shardJson);
+            dataFolder.file(bm25File, bm25Json);
+
+            const docTitles = Array.from(new Set(partEntries.map((x) => x.docTitle)));
+            manifestShards.push({
+              shardKey: `${grp.slug}${suffix}`,
+              folderId: grp.folderId,
+              folderName: grp.folderName,
+              file: shardFile,
+              bm25File,
+              docCount: docTitles.length,
+              sectionCount: partEntries.length,
+              sizeBytes: shardBytes,
+              // Slim title list ONLY (no full section summaries in manifest!)
+              documentTitles: docTitles,
+            });
+            totalSections += partEntries.length;
+            log(`Built ${shardFile} (${(shardBytes / 1024).toFixed(1)} KB, ${partEntries.length} sections) + ${bm25File} (${(byteLen(bm25Json) / 1024).toFixed(1)} KB)`);
+          }
+        }
+
+        const version = `${Date.now().toString(36)}_${rawDocs.length}`;
+        const manifest = {
+          version,
+          generatedAt: new Date().toISOString(),
+          totalDocs: rawDocs.length,
+          totalSections,
+          shards: manifestShards,
+        };
+        const manifestJson = JSON.stringify(manifest);
+        const manifestBytes = byteLen(manifestJson);
+
+        if (manifestBytes > MAX_MANIFEST_BYTES) {
+          log(`WARNING: manifest.json is ${(manifestBytes / 1024).toFixed(1)} KB (exceeds 300 KB target). Consider shortening titles.`);
+        }
+        dataFolder.file('manifest.json', manifestJson);
+
+        el('statDocs').textContent = String(rawDocs.length);
+        el('statSections').textContent = String(totalSections);
+        el('statShards').textContent = String(manifestShards.length);
+        el('statManifest').textContent = `${(manifestBytes / 1024).toFixed(1)} KB`;
+
+        log('Compressing ZIP archive…');
+        const blob = await zip.generateAsync({
+          type: 'blob',
+          compression: 'DEFLATE',
+          compressionOptions: { level: 6 },
+        });
+
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `nepal-pdf-static-data-${new Date().toISOString().slice(0, 10)}.zip`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+
+        log(`DONE! Extract the ZIP's "data/" folder into "public/data/" and commit/deploy.`);
+      } catch (err) {
+        log(`EXPORT FAILED: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        exportBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
