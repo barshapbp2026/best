@@ -1,0 +1,14 @@
+name = "merodafa"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "./public"
+
+# Non-secret environment variables (safe to commit)
+[vars]
+PROMPT_VERSION = "v1"
+ALLOWED_ORIGINS = "https://merodafa.pages.dev,https://your-custom-domain.com"
+
+# D1 binding — matches env.DB in functions/api/ask-ai-cache.js & ask-ai-generate.js
+[[d1_databases]]
+binding = "DB"
+database_name = "nepal-pdf-cache"
+database_id = "0c1bfcec-b1ea-4bd0-9de7-7ba6a9614610"
