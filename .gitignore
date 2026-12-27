@@ -1,11 +1,9 @@
-# Local secrets & Cloudflare state — NEVER commit these
-.env
-.env.*
-.dev.vars
-.wrangler/
-
-# Dependencies & OS noise
 node_modules/
+build/
+dist/
+coverage/
 .DS_Store
-Thumbs.db
 *.log
+.env*
+!.env.example
+submissions_pending/
