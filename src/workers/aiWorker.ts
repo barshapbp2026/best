@@ -13,9 +13,14 @@ if (env.backends?.onnx?.wasm) {
   env.backends.onnx.wasm.proxy = false;
 }
 
-const MODEL_ID = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
-const EMBED_IDB_NAME = 'nepal_legal_semantic_vectors_v2';
+const MODEL_ID = 'Xenova/multilingual-e5-small';
+const EMBED_IDB_NAME = 'nepal_legal_semantic_vectors_v3';
 const EMBED_IDB_STORE = 'vectors_by_hash';
+const IS_E5_MODEL = /e5/i.test(MODEL_ID);
+const formatQueryText = (text: string) =>
+  IS_E5_MODEL && !/^query:\s*/i.test(text) ? `query: ${text}` : text;
+const formatPassageText = (text: string) =>
+  IS_E5_MODEL && !/^passage:\s*/i.test(text) ? `passage: ${text}` : text;
 
 export interface WorkerLegalItem {
   id: string;
@@ -121,7 +126,7 @@ async function getOrCreateExtractor(): Promise<any> {
           runtimeWarmedUp = true;
           try {
             // Pre-warm WASM SIMD execution graph once during preload so the first voice query runs in <50ms
-            await embedTexts(ext, ['नेपाल कानून']);
+            await embedTexts(ext, [formatQueryText('नेपाल कानून')]);
           } catch {
             // non-fatal warmup error
           }
@@ -281,6 +286,7 @@ async function loadPrecomputedVectorsPack(): Promise<PrecomputedVectorsPack | nu
     if (
       !meta ||
       !meta.datasetKey ||
+      (meta.modelId && meta.modelId !== MODEL_ID) ||
       !Array.isArray(meta.ids) ||
       meta.ids.length === 0 ||
       meta.dim <= 0 ||
@@ -455,7 +461,7 @@ async function handleIndexItems(datasetKey: string, items: WorkerLegalItem[]) {
     const batch = missingItems.slice(start, start + BATCH_SIZE);
     const { dims, vectors } = await embedTexts(
       extractor,
-      batch.map(b => b.searchText || b.text || '')
+      batch.map(b => formatPassageText(b.searchText || b.text || ''))
     );
     if (myToken !== currentIndexingToken) return;
     if (!dims || vectors.length === 0) continue;
@@ -531,7 +537,7 @@ async function handleSemanticSearch(requestId: string, query: string, topK = 6) 
 
     // Encode ONLY the user's spoken query and compare against pre-computed/cached vectors (<50ms)
     const extractor = await getOrCreateExtractor();
-    const { dims, vectors } = await embedTexts(extractor, [clean]);
+    const { dims, vectors } = await embedTexts(extractor, [formatQueryText(clean)]);
     if (!dims || vectors.length === 0 || dims !== embeddingDim) {
       postOut({
         type: 'SEARCH_RESULT',
@@ -622,7 +628,10 @@ async function handleRankSentences(requestId: string, query: string, sentences: 
     }
     const extractor = await getOrCreateExtractor();
     const trimmed = list.map(s => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 480));
-    const { dims, vectors } = await embedTexts(extractor, [cleanQ, ...trimmed]);
+    const { dims, vectors } = await embedTexts(extractor, [
+      formatQueryText(cleanQ),
+      ...trimmed.map(s => (s ? formatPassageText(s) : s)),
+    ]);
     if (!dims || vectors.length !== trimmed.length + 1) {
       postOut({
         type: 'RANKS_RESULT',

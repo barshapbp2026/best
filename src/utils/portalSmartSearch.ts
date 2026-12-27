@@ -80,6 +80,7 @@ import { ensurePdfDafaShardLoaded } from '../services/tursoSummaryStore';
 import {
   DAFA_FINDER_RULES,
   detectCompoundFolderScope,
+  extractAllDafaOrSectionParams,
   extractDafaOrSectionParam,
   findExactSectionRowsInDocs,
   pairCrossLawDocsAndRows,
@@ -1048,28 +1049,46 @@ export async function runLocalPortalAiSearch(params: {
     scope.scopedDocs.length === 1 ||
     (scope.scopeDecision.tier === 1 && (scope.scopeDecision.lockedTargetPdfNames?.length || 0) === 1);
 
+  const explicitSections = extractAllDafaOrSectionParams(params.query);
   if (
     DAFA_FINDER_RULES.scopeLockPolicy.lockSingleExactSectionWhenPdfAndNumberKnown &&
-    scope.explicitSection &&
+    (explicitSections.length > 0 || scope.explicitSection) &&
     isSinglePdfLocked &&
     scope.scopedRows.length > 0
   ) {
-    const exactRows = findExactSectionRowsInDocs(scope.explicitSection, scope.scopedRows);
-    if (exactRows.length > 0) {
-      const winnerRows = exactRows.slice(
-        0,
-        DAFA_FINDER_RULES.scopeLockPolicy.maxExactSectionHits || 1
-      );
+    const targets = explicitSections.length > 0 ? explicitSections : [scope.explicitSection!];
+    const maxExactHits =
+      targets.length > 1
+        ? Math.min(6, targets.length * (DAFA_FINDER_RULES.scopeLockPolicy.maxExactSectionHits || 1))
+        : DAFA_FINDER_RULES.scopeLockPolicy.maxExactSectionHits || 1;
+    const winnerRows: LegalRow[] = [];
+    const seenRowKeys = new Set<string>();
+    for (const targetParam of targets) {
+      const exactRows = findExactSectionRowsInDocs(targetParam, scope.scopedRows);
+      for (const r of exactRows.slice(0, DAFA_FINDER_RULES.scopeLockPolicy.maxExactSectionHits || 1)) {
+        const rk = `${r.pdf_path || r.pdf_name}|${r.section_id || ''}|${r.anusuchi_id || ''}|${r.order_index || 0}`;
+        if (!seenRowKeys.has(rk)) {
+          seenRowKeys.add(rk);
+          winnerRows.push(r);
+        }
+        if (winnerRows.length >= maxExactHits) break;
+      }
+      if (winnerRows.length >= maxExactHits) break;
+    }
+
+    if (winnerRows.length > 0) {
       await hydrateRowsIfNeeded(winnerRows);
-      const exactItems = winnerRows.map(r => buildAnswerItemForRow(r, 1000));
-      const lead = exactItems[0];
-      const exactSpoken = lead
-        ? cleanSpokenNepali(
-            `${lead.cleanPdfTitle} को ${lead.sectionCitation}${
-              lead.sectionTitle ? ` (${lead.sectionTitle})` : ''
-            } मा ${lead.conciseSummary}`
+      const exactItems = winnerRows.map((r, idx) => buildAnswerItemForRow(r, 1000 - idx * 5));
+      const exactSpoken = cleanSpokenNepali(
+        exactItems
+          .map(
+            it =>
+              `${it.cleanPdfTitle} को ${it.sectionCitation}${
+                it.sectionTitle ? ` (${it.sectionTitle})` : ''
+              } मा ${it.conciseSummary}`
           )
-        : '';
+          .join(' ')
+      );
       const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
       return {
         scope,
@@ -1105,8 +1124,18 @@ export async function runLocalPortalAiSearch(params: {
       getRec,
     });
     if (initialPair && initialPair.pairedDocs.length >= 2) {
-      const allPairRows = initialPair.pairedDocs.flatMap(p => p.rows);
-      await hydrateRowsIfNeeded(allPairRows);
+      // Hydrate the full summary shard for each paired document before re-scoring so summaries participate!
+      const pairHydrateTargets: LegalRow[] = [];
+      for (const grp of initialPair.pairedDocs) {
+        const repRow =
+          grp.rows[0] ||
+          scope.scopedRows.find(
+            r => r.pdf_path === grp.doc.path || r.pdf_name === grp.doc.filename
+          );
+        if (repRow) pairHydrateTargets.push(repRow);
+        for (const r of grp.rows.slice(1)) pairHydrateTargets.push(r);
+      }
+      await hydrateRowsIfNeeded(pairHydrateTargets);
       // Re-score rows inside the paired docs now that their summary shards are loaded!
       const refinedPair =
         pairCrossLawDocsAndRows({

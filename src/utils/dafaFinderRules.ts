@@ -107,8 +107,8 @@ export interface ExtractedSectionParam {
 export function normalizeRomanizedLegalText(raw: string): string {
   if (!raw) return '';
   let text = String(raw).normalize('NFC');
-  // Insert space when a unit is glued to a digit (e.g. "dharaa5" -> "dharaa 5", "धारा५" -> "धारा ५")
-  text = text.replace(/([a-zA-Z\u0900-\u097F])(\d|[०-९])/g, '$1 $2');
+  // Insert space when a letter (NOT a Devanagari digit!) is glued to a digit (e.g. "dharaa5" -> "dharaa 5", "धारा५" -> "धारा ५", keeping "धारा ५४" intact!)
+  text = text.replace(/([a-zA-Z\u0900-\u0965\u0970-\u097F])(\d|[०-९])/g, '$1 $2');
   text = text.replace(/(\d|[०-९])(ma|ko|ka|ki|le|lai|मा|को|का|की|ले|लाई)\b/giu, '$1 $2');
 
   for (const rule of COMPILED_STRETCHED_RULES) {
@@ -138,39 +138,55 @@ export function normalizeRomanizedLegalText(raw: string): string {
 }
 
 /**
- * Shared deterministic section/dhara/dafa/niyam/anusuchi extractor for BOTH typing and voice queries.
- * Handles "धारा ५", "dharaa 5", "article 5", "dafa 8", "dafaa 8(1)", "दफा १२क", "अनुसूची ३", etc.
+ * Shared deterministic multi-section extractor for BOTH typing and voice queries.
+ * Handles single queries ("धारा ५४", "dafa 8(1)") AND multi-section queries like
+ * "धारा ११ र १२ तुलना", "dafa 5, 8 ra 10", "धारा ५ र धारा ९", "अनुसूची १ र २".
  */
-export function extractDafaOrSectionParam(query: string): ExtractedSectionParam | null {
-  if (!query) return null;
+export function extractAllDafaOrSectionParams(query: string): ExtractedSectionParam[] {
+  if (!query) return [];
   const mapped = toAsciiDigits(nepaliWordsToDigits(normalizeRomanizedLegalText(query)));
-  const re =
-    /(?:को\s+|का\s+|की\s+|मा\s+)?(अनुसूची|अनुसुची|परिच्छेद|उपदफा|उपधारा|उपनियम|दफा|धारा|नियम|निर्देशन|बुँदा|बुंदा)\s*(?:नं\.?|नम्बर|न\.?)?\s*(\d{1,4})(?:\s*\(\s*(\d{1,3}|[क-हa-z])\s*\)|\s*([क-ह])(?![\u0900-\u097F])|\s*([a-z]{1,2})(?![a-z]))?/giu;
+  const unitTokenPattern =
+    '(अनुसूची|अनुसुची|परिच्छेद|उपदफा|उपधारा|उपनियम|दफा|धारा|नियम|निर्देशन|बुँदा|बुंदा)';
+  const numPartPattern =
+    '(\\d{1,4})(?:\\s*\\(\\s*(\\d{1,3}|[क-हa-z])\\s*\\)|\\s*(?!र(?=$|[\\s,/\\d०-९]))([कखगघङचछजझञटठडढण])(?![\\u0900-\\u097F])|\\s*(?!(?:or|ra|ma|ko|ka|ki|le)(?![a-z]))([a-z]{1,2})(?![a-z]))?';
+  const re = new RegExp(
+    `(?:को\\s+|का\\s+|की\\s+|मा\\s+)?${unitTokenPattern}\\s*(?:नं\\.?|नम्बर|न\\.?)?\\s*${numPartPattern}`,
+    'giu'
+  );
+  const continuationRe = new RegExp(
+    `^\\s*(?:,|/|र|तथा|वा|अनि|ra|and|or|&|-)\\s*(?:${unitTokenPattern}\\s*)?(?:नं\\.?|नम्बर|न\\.?)?\\s*${numPartPattern}`,
+    'iu'
+  );
 
-  for (const m of mapped.matchAll(re)) {
-    if (!m[1] || !m[2]) continue;
-    const rawUnit = m[1];
-    const numPart = m[2];
-    const parenSub = m[3] || '';
-    const devaSuffix = m[4] || '';
-    const romanSuffix = m[5] ? ROMAN_SUFFIX_TO_DEVA[m[5].toLowerCase()] || '' : '';
+  const results: ExtractedSectionParam[] = [];
+  const seen = new Set<string>();
 
-    // BS enactment years (e.g. "ऐन २०१९", "नियम २०२१") are NOT section numbers.
+  const pushExtracted = (
+    rawMatch: string,
+    rawUnit: string,
+    numPart: string,
+    parenSub: string,
+    devaSuffix: string,
+    romanSuffixRaw: string
+  ) => {
+    const romanSuffix = romanSuffixRaw ? ROMAN_SUFFIX_TO_DEVA[romanSuffixRaw.toLowerCase()] || '' : '';
     const numVal = parseInt(numPart, 10);
+    // BS enactment years (e.g. "ऐन २०१९", "नियम २०२१") are NOT section numbers.
     if (numVal >= 1950 && numVal <= 2150 && !parenSub && !devaSuffix && !romanSuffix) {
-      continue;
+      return false;
     }
-
     const isAnusuchi = /अनुसूची|अनुसुची/.test(rawUnit);
     const impliesRules = rawUnit === 'नियम' || rawUnit === 'उपनियम';
     const unitLabel = DAFA_FINDER_RULES.sectionUnitAliases[rawUnit] || rawUnit;
     const suffix = devaSuffix || romanSuffix;
     const baseKey = normalizeSectionLookupKey(numPart);
     const key = normalizeSectionLookupKey(suffix ? `${numPart}${suffix}` : numPart);
+    const dedupeId = `${isAnusuchi ? 'anu' : 'sec'}:${key || baseKey}:${parenSub || ''}`;
+    if (seen.has(dedupeId)) return true;
+    seen.add(dedupeId);
     const fullRaw = suffix ? `${numPart}${suffix}` : parenSub ? `${numPart}(${parenSub})` : numPart;
-
-    return {
-      rawMatch: m[0],
+    results.push({
+      rawMatch,
       unitLabel,
       isAnusuchi,
       impliesRules,
@@ -178,8 +194,34 @@ export function extractDafaOrSectionParam(query: string): ExtractedSectionParam 
       baseKey: baseKey || key,
       subClause: parenSub || undefined,
       displayNum: toDevaDigits(fullRaw),
-    };
+    });
+    return true;
+  };
+
+  let lastConsumedEnd = -1;
+  for (const m of mapped.matchAll(re)) {
+    if (!m[1] || !m[2]) continue;
+    const matchStart = m.index ?? 0;
+    if (matchStart < lastConsumedEnd) continue;
+    const rawUnit = m[1];
+    const ok = pushExtracted(m[0], rawUnit, m[2], m[3] || '', m[4] || '', m[5] || '');
+    if (!ok) continue;
+
+    // Consume conjoined bare numbers referencing the same unit (e.g. "धारा ११ र १२", "दफा ५, ६ र ७")
+    let cursor = matchStart + m[0].length;
+    lastConsumedEnd = cursor;
+    for (let hop = 0; hop < 5; hop++) {
+      const cont = continuationRe.exec(mapped.slice(cursor));
+      if (!cont || !cont[2]) break;
+      const nextUnit = cont[1] || rawUnit;
+      const added = pushExtracted(cont[0].trim(), nextUnit, cont[2], cont[3] || '', cont[4] || '', cont[5] || '');
+      if (!added) break;
+      cursor += cont[0].length;
+      lastConsumedEnd = cursor;
+    }
   }
+
+  if (results.length > 0) return results;
 
   // Fallback for reversed ordinal + unit (e.g. "पहिलो अनुसूची" -> "1 अनुसूची")
   const reversedOrdinalMatch = mapped.match(
@@ -190,19 +232,30 @@ export function extractDafaOrSectionParam(query: string): ExtractedSectionParam 
     const numVal = parseInt(numPart, 10);
     if (numVal > 0 && numVal < 1950) {
       const key = normalizeSectionLookupKey(numPart);
-      return {
-        rawMatch: reversedOrdinalMatch[0],
-        unitLabel: 'अनुसूची',
-        isAnusuchi: true,
-        impliesRules: false,
-        key,
-        baseKey: key,
-        displayNum: toDevaDigits(numPart),
-      };
+      return [
+        {
+          rawMatch: reversedOrdinalMatch[0],
+          unitLabel: 'अनुसूची',
+          isAnusuchi: true,
+          impliesRules: false,
+          key,
+          baseKey: key,
+          displayNum: toDevaDigits(numPart),
+        },
+      ];
     }
   }
 
-  return null;
+  return [];
+}
+
+/**
+ * Shared deterministic section/dhara/dafa/niyam/anusuchi extractor for BOTH typing and voice queries.
+ * Returns the first extracted section (delegates to extractAllDafaOrSectionParams).
+ */
+export function extractDafaOrSectionParam(query: string): ExtractedSectionParam | null {
+  const all = extractAllDafaOrSectionParams(query);
+  return all.length > 0 ? all[0] : null;
 }
 
 /**
@@ -390,11 +443,11 @@ export function pairCrossLawDocsAndRows(params: {
       .sort((a, b) => b.score - a.score)
       .slice(0, maxDocsPerFolder);
 
-    // Take the single strongest matching PDF per folder (or up to 2 if close score)
+    // Take the strongest matching PDF(s) per folder up to maxCrossLawDocsPerFolder
     const topScore = candidates[0]?.score || 0;
     const chosenDocs = candidates
       .filter((c, i) => i === 0 || c.score >= topScore - 20)
-      .slice(0, 1);
+      .slice(0, maxDocsPerFolder);
 
     for (const { doc } of chosenDocs) {
       const cKey = canonicalPdfKey(doc.filename || doc.path);

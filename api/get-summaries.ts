@@ -21,14 +21,20 @@ export default async function handler(req: any, res: any) {
     const since = req?.query?.since ? String(req.query.since) : undefined;
     const fresh = String(req?.query?.fresh || '') === '1' || type === 'delta-head';
     const rawLimit = req?.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+    const isBroadDafaRequest = (type === 'all' || type === 'dafa') && !docId && !pdfPath;
+    const DEFAULT_BROAD_LIMIT = 500;
     const limit =
       rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0
         ? Math.min(2000, Math.max(1, Math.floor(rawLimit)))
+        : isBroadDafaRequest
+        ? DEFAULT_BROAD_LIMIT
         : undefined;
     const rawOffset = req?.query?.offset !== undefined ? Number(req.query.offset) : undefined;
     const offset =
       rawOffset !== undefined && Number.isFinite(rawOffset) && rawOffset >= 0
         ? Math.floor(rawOffset)
+        : isBroadDafaRequest
+        ? 0
         : undefined;
 
     if (fresh) {
@@ -51,6 +57,7 @@ export default async function handler(req: any, res: any) {
     return res.status(200).json({
       success: true,
       ...data,
+      ...(isBroadDafaRequest && rawLimit === undefined ? { defaultLimitApplied: DEFAULT_BROAD_LIMIT } : {}),
     });
   } catch (err: any) {
     return res.status(500).json({

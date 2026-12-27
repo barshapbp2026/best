@@ -1,6 +1,6 @@
 /**
  * Precomputes quantized int8 embeddings for all unique legal worker items using
- * Xenova/paraphrase-multilingual-MiniLM-L12-v2 (dtype='q4') so user browsers
+ * Xenova/multilingual-e5-small (dtype='q4') with E5 "passage:" prefixes so user browsers
  * load the complete vector matrix in ~50-100ms instead of burning CPU on-device.
  *
  * Designed to stay lightweight in memory (BATCH_SIZE=16, single-threaded ONNX,
@@ -13,17 +13,18 @@ import { buildWorkerIndexItemsForDataset } from '../src/utils/localSemanticBrain
 import { mirrorRepeatedDocumentSummaries } from '../src/utils/summarySanitizer';
 import type { DocumentSummary, LegalRow, StoredDafaSummaryRecord, StoredPdfSummaryRecord } from '../src/types';
 
-const MODEL_ID = 'Xenova/paraphrase-multilingual-MiniLM-L12-v2';
+const MODEL_ID = 'Xenova/multilingual-e5-small';
 const DTYPE = 'q4';
 const BATCH_SIZE = 16;
 const CHECKPOINT_EVERY = 512;
+const IS_E5_MODEL = /e5/i.test(MODEL_ID);
 
 const ROOT = process.cwd();
-const OUT_DIR = path.resolve(ROOT, 'public/data');
+const OUT_DIR = path.resolve(ROOT, 'data');
 const OUT_BIN = path.join(OUT_DIR, 'semantic-vectors-v1.bin');
 const OUT_META = path.join(OUT_DIR, 'semantic-vectors-v1.meta.json');
-const CHECKPOINT_BIN = '/tmp/semantic-vectors-v1.ckpt.bin';
-const CHECKPOINT_META = '/tmp/semantic-vectors-v1.ckpt.json';
+const CHECKPOINT_BIN = '/tmp/semantic-vectors-e5-v1.ckpt.bin';
+const CHECKPOINT_META = '/tmp/semantic-vectors-e5-v1.ckpt.json';
 
 env.allowLocalModels = false;
 env.cacheDir = '/tmp/hf-cache';
@@ -43,7 +44,7 @@ function readJsonIfExists<T>(filePath: string, fallback: T): T {
 
 function loadAllDafaSummaries(): Map<string, StoredDafaSummaryRecord> {
   const map = new Map<string, StoredDafaSummaryRecord>();
-  const shardsDir = path.resolve(ROOT, 'public/data/summary-shards');
+  const shardsDir = path.resolve(ROOT, 'data/summary-shards');
   if (!fs.existsSync(shardsDir)) return map;
   const manifest = readJsonIfExists<{
     pdfShards?: Record<string, { dafaShardFile?: string; file?: string }>;
@@ -78,7 +79,7 @@ function loadAllDafaSummaries(): Map<string, StoredDafaSummaryRecord> {
 }
 
 function loadPdfSummaries(): StoredPdfSummaryRecord[] {
-  const p = path.resolve(ROOT, 'public/data/summary-shards/pdf-summaries.json');
+  const p = path.resolve(ROOT, 'data/summary-shards/pdf-summaries.json');
   const raw = readJsonIfExists<unknown>(p, []);
   if (Array.isArray(raw)) return raw as StoredPdfSummaryRecord[];
   if (raw && typeof raw === 'object') {
@@ -105,15 +106,15 @@ function quantizeNormalizedToInt8(vec: ArrayLike<number>, offset: number, dim: n
 async function main() {
   const t0 = Date.now();
   console.log('[semantic-vectors] Loading catalog, rows, and summary shards...');
-  const rawRows = readJsonIfExists<LegalRow[]>(path.resolve(ROOT, 'public/data/all_rows.json'), []);
-  const rawPdfCatalog = readJsonIfExists<unknown>(path.resolve(ROOT, 'public/data/pdfs.json'), []);
+  const rawRows = readJsonIfExists<LegalRow[]>(path.resolve(ROOT, 'src/data/all_rows.json'), []);
+  const rawPdfCatalog = readJsonIfExists<unknown>(path.resolve(ROOT, 'data/pdfs.json'), []);
   const pdfCatalog: DocumentSummary[] = Array.isArray(rawPdfCatalog)
     ? (rawPdfCatalog as DocumentSummary[])
     : rawPdfCatalog && typeof rawPdfCatalog === 'object' && Array.isArray((rawPdfCatalog as { pdfs?: unknown[] }).pdfs)
     ? ((rawPdfCatalog as { pdfs: DocumentSummary[] }).pdfs)
     : [];
   if (rawRows.length === 0) {
-    throw new Error('public/data/all_rows.json is empty or missing');
+    throw new Error('src/data/all_rows.json is empty or missing');
   }
   const rawDafaMap = loadAllDafaSummaries();
   const rawPdfSummaries = loadPdfSummaries();
@@ -175,7 +176,10 @@ async function main() {
 
   for (let i = startOrderIdx; i < count; i += BATCH_SIZE) {
     const slice = order.slice(i, i + BATCH_SIZE);
-    const texts = slice.map(s => (workerItems[s.origIdx].searchText || workerItems[s.origIdx].text || '').slice(0, 1200));
+    const texts = slice.map(s => {
+      const body = (workerItems[s.origIdx].searchText || workerItems[s.origIdx].text || '').slice(0, 1200);
+      return IS_E5_MODEL && !/^passage:\s*/i.test(body) ? `passage: ${body}` : body;
+    });
     const out = await extractor(texts, { pooling: 'mean', normalize: true });
     const data = out?.data as Float32Array | number[];
     const dimsArr: number[] = Array.isArray(out?.dims) ? out.dims : [slice.length, dim];

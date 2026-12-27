@@ -126,6 +126,8 @@ function copyRepoDataToPublicPlugin(): Plugin {
           'updafa_inventory.json',
           'sabdakosh.json',
           'cleanup-report.json',
+          'semantic-vectors-v1.meta.json',
+          'semantic-vectors-v1.bin',
         ]) {
           try {
             linkOrCopyFileSync(path.join(dataDir, fileName), path.join(distDataDir, fileName), true);
@@ -231,7 +233,7 @@ export default defineConfig(() => {
     },
     build: {
       copyPublicDir: false,
-      emptyOutDir: false,
+      emptyOutDir: true,
       rollupOptions: {
         output: {
           manualChunks(id) {
