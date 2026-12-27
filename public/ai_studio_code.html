@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="ne">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>नेपाली कानुन खोज — छिटो PDF दफा तथा सारांश खोज</title>
+  <meta name="description" content="नेपालका ऐन, नियम, संविधान तथा निर्देशिकाहरूको छिटो दफा, धारा र सारांश खोज (आवाज र टेक्स्ट)।" />
+  <style>
+    :root {
+      --bg: #f4f7fb;
+      --surface: #ffffff;
+      --border: #d8e1ee;
+      --text: #10203a;
+      --muted: #536580;
+      --primary: #1d4ed8;
+      --primary-hover: #1e40af;
+      --accent: #0f766e;
+      --warn-bg: #fff8e1;
+      --warn-border: #f59e0b;
+      --warn-text: #7c4a03;
+      --ai-bg: #f0f5ff;
+      --ai-border: #bfdbfe;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Noto Sans Devanagari", "Segoe UI", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.55;
+    }
+    .container { max-width: 820px; margin: 0 auto; padding: 18px 14px 48px; }
+    header { margin-bottom: 14px; }
+    header h1 { margin: 0; font-size: 1.35rem; color: var(--text); }
+    header p { margin: 4px 0 0; font-size: 0.9rem; color: var(--muted); }
+
+    .banner {
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 0.88rem;
+    }
+    .banner a, .banner button {
+      background: #d97706;
+      color: #fff;
+      text-decoration: none;
+      border: none;
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .search-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      box-shadow: 0 2px 10px rgba(16, 32, 58, 0.05);
+      margin-bottom: 14px;
+    }
+    .search-row { display: flex; gap: 8px; align-items: stretch; }
+    #queryInput {
+      flex: 1;
+      min-width: 0;
+      padding: 11px 13px;
+      font-size: 1rem;
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      outline: none;
+      color: var(--text);
+    }
+    #queryInput:focus { border-color: var(--primary); }
+    .btn {
+      border: none;
+      border-radius: 10px;
+      padding: 0 15px;
+      font-size: 0.94rem;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      min-height: 44px;
+    }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-mic { background: #e8eef9; color: var(--primary); border: 1px solid #c7d7f4; }
+    .btn-mic.listening { background: #dc2626; color: #fff; border-color: #dc2626; }
+    .btn-secondary { background: #eff3f8; color: var(--text); border: 1px solid var(--border); }
+    .btn-ai { background: var(--accent); color: #fff; width: 100%; margin-top: 10px; }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+    .controls-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-top: 10px;
+    }
+    #folderSelect {
+      flex: 1;
+      min-width: 180px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #fff;
+      font-size: 0.9rem;
+      color: var(--text);
+    }
+    .status { font-size: 0.84rem; color: var(--muted); }
+
+    .result-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 10px;
+    }
+    .result-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-bottom: 6px;
+    }
+    .tag {
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 6px;
+      background: #e8eef9;
+      color: #1e40af;
+    }
+    .tag.exact { background: #d1fae5; color: #065f46; }
+    .tag.page { background: #f1f5f9; color: #475569; }
+    .result-title { margin: 0 0 4px; font-size: 1.02rem; font-weight: 700; color: var(--text); }
+    .result-doc { margin: 0 0 8px; font-size: 0.82rem; color: var(--muted); }
+    .result-summary { margin: 0; font-size: 0.94rem; color: #1f2e47; white-space: pre-line; }
+    .result-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .result-actions .btn { min-height: 34px; padding: 4px 10px; font-size: 0.82rem; border-radius: 8px; }
+
+    .ai-box {
+      background: var(--ai-bg);
+      border: 1px solid var(--ai-border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-top: 14px;
+    }
+    .ai-box h2 { margin: 0 0 6px; font-size: 0.98rem; color: #1e3a8a; }
+    .ai-answer { margin: 10px 0 0; font-size: 0.94rem; white-space: pre-line; color: #10203a; }
+    .turnstile-slot { margin-top: 10px; min-height: 0; }
+    .muted-note { font-size: 0.78rem; color: var(--muted); margin-top: 6px; }
+    footer {
+      margin-top: 24px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-align: center;
+    }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>नेपाली कानुन दफा तथा सारांश खोज</h1>
+      <p>तुरुन्त दफा/धारा खोज (अफलाइन-सक्षम, $0 सर्भर कल) + आवश्यक परेमा सरल AI व्याख्या।</p>
+    </header>
+
+    <!-- Shown automatically inside Facebook / Messenger / WhatsApp / Instagram / TikTok WebViews -->
+    <div id="webviewBanner" class="banner" hidden>
+      <span><strong>आवाज खोजका लागि Chrome मा खोल्नुहोस्:</strong> इन-एप ब्राउजरमा माइक्रोफोन/आवाज अवरुद्ध हुन सक्छ।</span>
+      <div style="display:flex; gap:6px;">
+        <a id="openChromeLink" href="#">Open in Chrome</a>
+        <button id="copyUrlBtn" type="button">लिंक कपी</button>
+      </div>
+    </div>
+
+    <section class="search-card">
+      <form id="searchForm" class="search-row">
+        <input
+          id="queryInput"
+          type="search"
+          maxlength="300"
+          autocomplete="off"
+          placeholder="उदा: धारा १६८(५), दफा १२, नागरिकता प्रक्रिया…"
+          aria-label="खोज प्रश्न"
+        />
+        <button id="micBtn" type="button" class="btn btn-mic" hidden title="आवाजले खोज्नुहोस्">🎤</button>
+        <button id="searchBtn" type="submit" class="btn btn-primary">खोज्नुहोस्</button>
+      </form>
+      <div class="controls-row">
+        <select id="folderSelect" aria-label="श्रेणी छान्नुहोस्">
+          <option value="__all__">सबै श्रेणी (स्वतः छनोट)</option>
+        </select>
+        <span id="statusText" class="status">डाटा लोड हुँदैछ…</span>
+      </div>
+    </section>
+
+    <main id="resultsContainer" aria-live="polite"></main>
+
+    <!-- Tier 2 Explicit "Ask AI" Panel (shown ONLY after search results) -->
+    <section id="aiPanel" class="ai-box" hidden>
+      <h2>थप सरल व्याख्या चाहिन्छ? (Ask AI)</h2>
+      <p class="muted-note" style="margin:0;">
+        खोज परिणाममा आधारित सरल नेपाली व्याख्या हेर्न मात्र तल क्लिक गर्नुहोस्। पहिले क्यास जाँचिन्छ, नभए मात्र AI कल हुन्छ।
+      </p>
+      <div id="turnstileSlot" class="turnstile-slot"></div>
+      <button id="askAiBtn" type="button" class="btn btn-ai">Ask AI for Custom Explanation</button>
+      <p id="aiStatus" class="muted-note" hidden></p>
+      <div id="aiAnswer" class="ai-answer" hidden></div>
+      <div id="aiActions" class="result-actions" hidden>
+        <button id="aiSpeakBtn" type="button" class="btn btn-secondary" hidden>🔊 सुन्नुहोस्</button>
+        <button id="aiCopyBtn" type="button" class="btn btn-secondary">कपी</button>
+      </div>
+    </section>
+
+    <footer>
+      शैक्षिक प्रयोजनका लागि मात्र। आधिकारिक कानुनी प्रयोजनका लागि मूल नेपाल राजपत्र/ऐन नै मान्य हुनेछ।
+    </footer>
+  </div>
+
+  <!-- App config: replace YOUR_TURNSTILE_SITE_KEY with your Cloudflare Turnstile Site Key -->
+  <script>
+    window.APP_CONFIG = {
+      TURNSTILE_SITE_KEY: 'YOUR_TURNSTILE_SITE_KEY',
+      PROMPT_VERSION: 'v1',
+      MAX_RAM_SHARDS: 3,
+    };
+  </script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
