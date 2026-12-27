@@ -1,0 +1,7 @@
+{
+  "name": "nepaldafa-static",
+  "private": true,
+  "scripts": {
+    "build": "echo Static build ready"
+  }
+}
