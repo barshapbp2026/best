@@ -557,4 +557,470 @@ function splitIntoSpeechChunks(text, maxLen = 175) {
       if (part.length <= maxLen) {
         buf = part;
       } else {
-        const words = part
+                const words = part.split(" ");
+        buf = "";
+        for (const w of words) {
+          if ((buf + " " + w).trim().length <= maxLen) {
+            buf = (buf + " " + w).trim();
+          } else {
+            if (buf) chunks.push(buf);
+            buf = w;
+          }
+        }
+      }
+    }
+  }
+  if (buf) chunks.push(buf);
+  return chunks;
+}
+
+function resetSpeakBtn() {
+  if (activeSpeakBtn) {
+    activeSpeakBtn.textContent = "🔊 सुन्नुहोस्";
+    activeSpeakBtn = null;
+  }
+}
+
+function stopSpeaking() {
+  ttsRunId += 1;
+  if (ttsTimer) {
+    clearTimeout(ttsTimer);
+    ttsTimer = null;
+  }
+  if ("speechSynthesis" in window) {
+    try { window.speechSynthesis.cancel(); } catch {}
+  }
+  resetSpeakBtn();
+}
+
+function speakNepali(text, btnEl) {
+  if (!("speechSynthesis" in window)) {
+    statusText.textContent = "तपाईँको ब्राउजरमा आवाज (TTS) समर्थित छैन।";
+    return;
+  }
+
+  // Toggle stop if user clicks the same button again
+  if (btnEl && activeSpeakBtn === btnEl) {
+    stopSpeaking();
+    return;
+  }
+
+  stopSpeaking();
+  const voice = refreshNepaliVoice();
+  const chunks = splitIntoSpeechChunks(text, 175);
+  if (chunks.length === 0) return;
+
+  const myRun = ttsRunId;
+  if (btnEl) {
+    activeSpeakBtn = btnEl;
+    btnEl.textContent = "⏹ रोक्नुहोस्";
+  }
+
+  if (!nepaliVoice && fallbackVoice) {
+    statusText.textContent = "नेपाली आवाज नभएकोले हिन्दी आवाजमा पढिँदैछ।";
+  } else if (!voice) {
+    statusText.textContent = "नेपाली आवाज डाउनलोड नभएकोले फोनको default आवाज प्रयोग हुँदैछ।";
+  }
+
+  const speakNext = (idx) => {
+    if (myRun !== ttsRunId) return;
+    if (idx >= chunks.length) {
+      resetSpeakBtn();
+      return;
+    }
+    const utter = new SpeechSynthesisUtterance(chunks[idx]);
+    if (voice) {
+      utter.voice = voice;
+      utter.lang = voice.lang || "ne-NP";
+    } else {
+      utter.lang = "ne-NP";
+    }
+    utter.rate = 0.92;
+    utter.pitch = 1.0;
+    utter.volume = 1.0;
+    utter.onend = () => {
+      if (myRun !== ttsRunId) return;
+      ttsTimer = setTimeout(() => speakNext(idx + 1), 40);
+    };
+    utter.onerror = (ev) => {
+      if (myRun !== ttsRunId) return;
+      if (ev && ev.error !== "interrupted" && ev.error !== "canceled") {
+        statusText.textContent = "आवाज बजाउन सकिएन। फोनको Settings → Text-to-speech मा नेपाली voice जाँच्नुहोस्।";
+      }
+      resetSpeakBtn();
+    };
+    try {
+      window.speechSynthesis.resume();
+      window.speechSynthesis.speak(utter);
+    } catch {
+      statusText.textContent = "आवाज बजाउन सकिएन।";
+      resetSpeakBtn();
+    }
+  };
+
+  // Critical Android Chrome fix: wait briefly after cancel() before speak()
+  ttsTimer = setTimeout(() => speakNext(0), 80);
+}
+
+if ("speechSynthesis" in window) {
+  refreshNepaliVoice();
+  window.speechSynthesis.addEventListener("voiceschanged", refreshNepaliVoice);
+}
+
+// ---------------- Progressive Nepali Voice Input (SpeechRecognition) ----------------
+function initVoiceInput() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR || detectInAppWebView()) return;
+  micBtn.hidden = false;
+  let recognition = null;
+  let listening = false;
+
+  micBtn.addEventListener("click", () => {
+    if (listening && recognition) {
+      recognition.stop();
+      return;
+    }
+    stopSpeaking();
+    recognition = new SR();
+    recognition.lang = "ne-NP";
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      listening = true;
+      micBtn.classList.add("listening");
+      statusText.textContent = "सुन्दैछु… नेपालीमा बोल्नुहोस्।";
+    };
+    recognition.onresult = (event) => {
+      const transcript = event.results?.[0]?.[0]?.transcript || "";
+      if (transcript.trim()) {
+        queryInput.value = transcript.trim();
+        void executeSearch(transcript.trim());
+      }
+    };
+    recognition.onerror = (event) => {
+      statusText.textContent =
+        event.error === "not-allowed"
+          ? "माइक्रोफोन अनुमति अस्वीकृत भयो। कृपया टेक्स्टबाट खोज्नुहोस्।"
+          : "आवाज बुझ्न सकिएन। कृपया फेरि बोल्नुहोस् वा टाइप गर्नुहोस्।";
+    };
+    recognition.onend = () => {
+      listening = false;
+      micBtn.classList.remove("listening");
+    };
+    try {
+      recognition.start();
+    } catch {
+      listening = false;
+      micBtn.classList.remove("listening");
+    }
+  });
+}
+
+// ---------------- Safe DOM Rendering (Zero XSS) ----------------
+function renderResults(results, elapsedMs) {
+  stopSpeaking();
+  resultsContainer.textContent = "";
+
+  if (results.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "result-card";
+    const msg = document.createElement("p");
+    msg.className = "result-summary";
+    msg.textContent = "मिल्दो दफा/सारांश भेटिएन। अर्को शब्द वा श्रेणी छान्नुहोस्, वा तल Ask AI प्रयोग गर्नुहोस्।";
+    empty.appendChild(msg);
+    resultsContainer.appendChild(empty);
+    aiPanel.hidden = !lastSearchQuery;
+    return;
+  }
+
+  for (const item of results) {
+    const e = item.entry;
+    const card = document.createElement("article");
+    card.className = "result-card";
+
+    const meta = document.createElement("div");
+    meta.className = "result-meta";
+
+    const refTag = document.createElement("span");
+    refTag.className = "tag " + (item.matchType === "exact" ? "exact" : "");
+    refTag.textContent = e.ref || "दफा";
+    meta.appendChild(refTag);
+
+    if (e.p) {
+      const pageTag = document.createElement("span");
+      pageTag.className = "tag page";
+      pageTag.textContent = "पृष्ठ " + e.p;
+      meta.appendChild(pageTag);
+    }
+
+    const title = document.createElement("h3");
+    title.className = "result-title";
+    title.textContent = e.t || e.ref || e.docTitle;
+
+    const docLine = document.createElement("p");
+    docLine.className = "result-doc";
+    docLine.textContent = e.docTitle + (e.r ? " (" + e.r + ")" : "");
+
+    const summary = document.createElement("p");
+    summary.className = "result-summary";
+    summary.textContent = e.s || "";
+
+    const actions = document.createElement("div");
+    actions.className = "result-actions";
+
+    if ("speechSynthesis" in window) {
+      const speakBtn = document.createElement("button");
+      speakBtn.type = "button";
+      speakBtn.className = "btn btn-secondary";
+      speakBtn.textContent = "🔊 सुन्नुहोस्";
+      speakBtn.addEventListener("click", () => {
+        speakNepali((e.docTitle || "") + "। " + (e.t || e.ref || "") + "। " + (e.s || ""), speakBtn);
+      });
+      actions.appendChild(speakBtn);
+    }
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn btn-secondary";
+    copyBtn.textContent = "कपी";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(e.docTitle + "\n" + e.ref + " — " + e.t + " (पृष्ठ " + e.p + ")\n" + e.s);
+        copyBtn.textContent = "कपी भयो";
+      } catch {
+        copyBtn.textContent = "असफल";
+      }
+    });
+    actions.appendChild(copyBtn);
+
+    card.append(meta, title, docLine, summary, actions);
+    resultsContainer.appendChild(card);
+  }
+
+  statusText.textContent = results.length + " नतिजा भेटियो (" + elapsedMs + " ms)";
+  aiPanel.hidden = false;
+}
+
+// ---------------- Search Execution ----------------
+async function executeSearch(rawQuery) {
+  const q = String(rawQuery || "").trim().slice(0, 300);
+  if (!q) return;
+
+  if (!manifest) {
+    statusText.textContent = "डाटा अझै लोड हुँदैछ, कृपया पर्खनुहोस्…";
+    return;
+  }
+
+  const t0 = performance.now();
+  lastSearchQuery = q;
+  aiAnswer.hidden = true;
+  aiAnswer.textContent = "";
+  aiActions.hidden = true;
+  aiStatus.hidden = true;
+
+  const selectedFolder = folderSelect.value;
+  const targets = pickCandidateShards(q, selectedFolder);
+  if (targets.length === 0) {
+    lastSearchResults = [];
+    renderResults([], Math.round(performance.now() - t0));
+    return;
+  }
+
+  statusText.textContent = "खोज्दैछु…";
+  try {
+    const pairs = await Promise.all(targets.map((m) => loadShardPair(m)));
+    const sectionTargets = extractSectionTargets(q);
+    const qTokens = tokenizeNepali(q);
+    const docTokens = qTokens.filter((t) => !/^\d+$/.test(t));
+    const years = extractBsYears(q);
+
+    const exactHits = [];
+    const bm25Hits = [];
+    for (const pair of pairs) {
+      const entries = pair.shard?.entries || [];
+      if (sectionTargets.length > 0) {
+        exactHits.push(...scoreExactMatches(entries, sectionTargets, docTokens, years));
+      }
+      bm25Hits.push(...scoreBm25(pair.bm25, entries, qTokens, docTokens, years, 10));
+    }
+
+    // Sort globally by doc+section relevance & deduplicate across folders (e.g. 4_p3 & 12_p1)
+    const seen = new Set();
+    const combined = [];
+    const ordered = [
+      ...exactHits.sort((a, b) => b.score - a.score),
+      ...bm25Hits.sort((a, b) => b.score - a.score),
+    ];
+    for (const h of ordered) {
+      const e = h.entry;
+      const k = normalizeNepaliForSearch(e.docTitle) + "|" + normalizeNepaliForSearch(e.ref) + "|" + normalizeNepaliForSearch(e.p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      combined.push(h);
+      if (combined.length >= 10) break;
+    }
+
+    lastSearchResults = combined;
+    renderResults(combined, Math.round(performance.now() - t0));
+  } catch (err) {
+    statusText.textContent = "खोज असफल भयो: " + err.message;
+  }
+}
+
+// ---------------- Tier 2: Lazy Turnstile + Split Cache/Generate Endpoints ----------------
+function loadTurnstileScript() {
+  if (turnstileScriptPromise) return turnstileScriptPromise;
+  turnstileScriptPromise = new Promise((resolve, reject) => {
+    if (window.turnstile) {
+      resolve(window.turnstile);
+      return;
+    }
+    const s = document.createElement("script");
+    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    s.async = true;
+    s.defer = true;
+    s.onload = () => resolve(window.turnstile);
+    s.onerror = () => reject(new Error("Turnstile load failed"));
+    document.head.appendChild(s);
+  });
+  return turnstileScriptPromise;
+}
+
+async function getTurnstileToken() {
+  if (!TURNSTILE_SITE_KEY || TURNSTILE_SITE_KEY === "YOUR_TURNSTILE_SITE_KEY") {
+    throw new Error("Turnstile Site Key सेट गरिएको छैन।");
+  }
+  const ts = await loadTurnstileScript();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Turnstile timeout")), 45000);
+    if (turnstileWidgetId !== null) {
+      try { ts.remove(turnstileWidgetId); } catch {}
+      turnstileWidgetId = null;
+    }
+    turnstileWidgetId = ts.render(turnstileSlot, {
+      sitekey: TURNSTILE_SITE_KEY,
+      size: "compact",
+      callback: (token) => {
+        clearTimeout(timer);
+        resolve(token);
+      },
+      "error-callback": () => {
+        clearTimeout(timer);
+        reject(new Error("सुरक्षा प्रमाणीकरण (Turnstile) असफल भयो।"));
+      },
+    });
+  });
+}
+
+function showAiAnswer(text, metaLabel) {
+  aiAnswer.textContent = text;
+  aiAnswer.hidden = false;
+  aiActions.hidden = false;
+  aiSpeakBtn.hidden = !("speechSynthesis" in window);
+  aiStatus.textContent = metaLabel;
+  aiStatus.hidden = false;
+}
+
+askAiBtn.addEventListener("click", async () => {
+  if (!lastSearchQuery) return;
+  askAiBtn.disabled = true;
+  aiAnswer.hidden = true;
+  aiActions.hidden = true;
+  aiStatus.hidden = false;
+  aiStatus.textContent = "क्यास जाँच्दैछु…";
+
+  try {
+    const normalizedQuery = normalizeQueryForHash(lastSearchQuery);
+    const hash = await sha256Hex(PROMPT_VERSION + "\n" + normalizedQuery);
+
+    const cacheRes = await fetch("/api/ask-ai-cache?h=" + hash, { method: "GET" });
+    if (cacheRes.ok) {
+      const cached = await cacheRes.json();
+      if (cached && cached.answer) {
+        showAiAnswer(cached.answer, "क्यासबाट तुरुन्त देखाइयो (" + (cached.modelUsed || "cached") + ")");
+        return;
+      }
+    }
+
+    aiStatus.textContent = "सुरक्षा प्रमाणीकरण (Turnstile) हुँदैछ…";
+    const turnstileToken = await getTurnstileToken();
+
+    aiStatus.textContent = "AI व्याख्या तयार हुँदैछ…";
+    const contextText = lastSearchResults
+      .slice(0, 4)
+      .map((r) => "[" + r.entry.docTitle + " | " + r.entry.ref + " | पृ." + r.entry.p + "] " + r.entry.t + ": " + r.entry.s)
+      .join("\n")
+      .slice(0, 2800);
+
+    const genRes = await fetch("/api/ask-ai-generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        query: lastSearchQuery.slice(0, 300),
+        hash,
+        context: contextText,
+        turnstileToken,
+      }),
+    });
+
+    const data = await genRes.json().catch(() => ({}));
+    if (!genRes.ok || !data.answer) {
+      throw new Error(data.error || "AI सर्भर त्रुटि (" + genRes.status + ")");
+    }
+    showAiAnswer(data.answer, "AI व्याख्या (" + (data.modelUsed || "AI") + ")");
+  } catch (err) {
+    aiStatus.textContent = err instanceof Error ? err.message : "AI व्याख्या लिन सकिएन।";
+    aiStatus.hidden = false;
+  } finally {
+    askAiBtn.disabled = false;
+  }
+});
+
+aiSpeakBtn.addEventListener("click", () => {
+  if (aiAnswer.textContent) speakNepali(aiAnswer.textContent, aiSpeakBtn);
+});
+
+aiCopyBtn.addEventListener("click", async () => {
+  if (!aiAnswer.textContent) return;
+  try {
+    await navigator.clipboard.writeText(aiAnswer.textContent);
+    aiCopyBtn.textContent = "कपी भयो";
+    setTimeout(() => { aiCopyBtn.textContent = "कपी"; }, 1500);
+  } catch {
+    aiCopyBtn.textContent = "असफल";
+  }
+});
+
+// ---------------- Boot (ONLY loads slim manifest.json) ----------------
+async function boot() {
+  initWebViewBanner();
+  initVoiceInput();
+
+  try {
+    const res = await fetch("/data/manifest.json", { cache: "no-cache" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    manifest = await res.json();
+
+    const seenFolders = new Set();
+    for (const s of manifest.shards || []) {
+      if (seenFolders.has(s.folderId)) continue;
+      seenFolders.add(s.folderId);
+      const opt = document.createElement("option");
+      opt.value = s.folderId;
+      opt.textContent = s.folderName;
+      folderSelect.appendChild(opt);
+    }
+
+    statusText.textContent = (manifest.totalDocs || 0) + " कागजात तयार (तुरुन्त खोज)";
+  } catch (err) {
+    statusText.textContent = "manifest.json लोड हुन सकेन (" + err.message + ")";
+  }
+}
+
+searchForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void executeSearch(queryInput.value);
+});
+
+boot();
