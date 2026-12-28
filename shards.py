@@ -171,5 +171,5 @@ manifest = {
 }
 with open(os.path.join(OUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(manifest, f, ensure_ascii=False)
-    if __name__ == "__main__":
+if __name__ == "__main__":
     main()
