@@ -22,8 +22,7 @@ jobs:
       - name: Commit generated public/data files
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git config user.email "actions@example.com"
           git add public/data/manifest.json public/data/shard-*.json public/data/bm25-*.json
           git diff --cached --quiet || git commit -m "chore: rebuild full branch-2 shards (13,207 sections)"
           git push
-          
