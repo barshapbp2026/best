@@ -1,26 +1,3 @@
-====================================================================
-  NEPAL PDF BRANCH-2 SHARDS BUILDER CARD (VERIFIED & BUG-FREE)
-  Source: data/summary-shards/ (237/237 PDFs | 0 missing)
-  Output: public/data/ (manifest.json + 20 shards + 20 bm25 files)
-  Totals: 212 unique law titles | 13,207 searchable sections
-          (13,139 dafa/updafa + 68 extra PDF sections)
-  Sizes : manifest.json ~40 KB | max shard 2.2 MB | ZIP equiv ~3.8 MB
-====================================================================
-
---------------------------------------------------------------------
-WHAT WAS FIXED vs YOUR OLD shards.py
---------------------------------------------------------------------
-[1] Reads real dafa shard fields (pdfName, sectionId, titleName,
-    titlePage, anusuchiId, anusuchiTitle, summaryNepali,
-    updafaSummary, updafaItems) so धारा ५४ / दफा १२ search works.
-[2] Skips manifest.json (no metadata polluting search records).
-[3] Canonicalizes folderId ("१२" == "१२.", "५" == "५.", "२., ११." -> "2").
-[4] Deduplicates pdf-summaries.json against already-covered dafa shards.
-[5] Uses safe NFC + ०-९ -> 0-9 + व/ब & श/ष/स normalization + BM25.
-
---------------------------------------------------------------------
-FILE 1: shards.py  (put in repo root of your branch)
---------------------------------------------------------------------
 import json, os, re, unicodedata
 
 SRC_DIR = "data/summary-shards"
