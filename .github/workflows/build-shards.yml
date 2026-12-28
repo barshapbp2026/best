@@ -1,0 +1,28 @@
+name: Build Branch-2 Static Shards
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "shards.py"
+      - "data/summary-shards/**"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run fixed shards.py
+        run: python3 shards.py
+      - name: Commit generated public/data files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+          git add public/data/manifest.json public/data/shard-*.json public/data/bm25-*.json
+          git diff --cached --quiet || git commit -m "chore: rebuild full branch-2 shards (13,207 sections)"
+          git push
