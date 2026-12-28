@@ -26,3 +26,4 @@ jobs:
           git add public/data/manifest.json public/data/shard-*.json public/data/bm25-*.json
           git diff --cached --quiet || git commit -m "chore: rebuild full branch-2 shards (13,207 sections)"
           git push
+          
