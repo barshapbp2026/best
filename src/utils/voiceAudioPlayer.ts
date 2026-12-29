@@ -233,6 +233,11 @@ export function stopAllVoicePlayback(exceptSource?: ActiveSpeechState['source'])
     activeAuxNodes = [];
   }
 
+  if (pendingBrowserSpeechTimer !== null) {
+    clearTimeout(pendingBrowserSpeechTimer);
+    pendingBrowserSpeechTimer = null;
+  }
+
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     try {
       window.speechSynthesis.cancel();
@@ -554,12 +559,46 @@ export function playTtsWavBase64AndWait(
   });
 }
 
-export function splitSpeechChunks(text: string, maxLen = 190, maxChunks = 12): string[] {
-  const sentences = text
+function sanitizeSymbolsForBrowserSpeech(text: string): string {
+  return String(text || '')
+    .replace(/\|/g, '। ')
+    .replace(/[•*#_~`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitLongSegmentByWords(segment: string, maxLen: number): string[] {
+  const words = segment.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
+  let buf = '';
+  for (const w of words) {
+    const candidate = buf ? `${buf} ${w}` : w;
+    if (candidate.length <= maxLen) {
+      buf = candidate;
+    } else {
+      if (buf) out.push(buf);
+      if (w.length > maxLen) {
+        for (let i = 0; i < w.length; i += maxLen) {
+          out.push(w.slice(i, i + maxLen));
+        }
+        buf = '';
+      } else {
+        buf = w;
+      }
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
+export function splitSpeechChunks(text: string, maxLen = 175, maxChunks = 12): string[] {
+  const cleaned = sanitizeSymbolsForBrowserSpeech(text);
+  if (!cleaned) return [];
+  const sentences = cleaned
     .split(/(?<=[।.?!;\n])\s+/)
     .map(s => s.trim())
     .filter(Boolean);
-  if (sentences.length === 0) return [text.slice(0, maxLen)];
+  if (sentences.length === 0) return splitLongSegmentByWords(cleaned, maxLen).slice(0, maxChunks);
 
   const chunks: string[] = [];
   let current = '';
@@ -577,7 +616,13 @@ export function splitSpeechChunks(text: string, maxLen = 190, maxChunks = 12): s
           sub = (sub ? sub + ' ' : '') + part;
         } else {
           if (sub) chunks.push(sub);
-          sub = part.length > maxLen ? part.slice(0, maxLen) : part;
+          if (part.length > maxLen) {
+            const wordPieces = splitLongSegmentByWords(part, maxLen);
+            chunks.push(...wordPieces.slice(0, -1));
+            sub = wordPieces[wordPieces.length - 1] || '';
+          } else {
+            sub = part;
+          }
         }
       }
       if (sub) chunks.push(sub);
@@ -752,6 +797,7 @@ export function setCachedClientTtsAudio(key: string, base64Wav: string): void {
 }
 
 let cachedBrowserVoices: SpeechSynthesisVoice[] = [];
+let pendingBrowserSpeechTimer: ReturnType<typeof setTimeout> | null = null;
 
 function refreshVoicesCache(): SpeechSynthesisVoice[] {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) return [];
@@ -931,7 +977,7 @@ export function speakWithBrowserFallback(
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
     return false;
   }
-  const clean = cleanSpokenNepali(rawText);
+  const clean = sanitizeSymbolsForBrowserSpeech(cleanSpokenNepali(rawText));
   if (!clean) return false;
 
   const voiceStyle: VoiceStylePref = callbacks?.voiceStyle || 'nepali_documentary';
@@ -939,7 +985,8 @@ export function speakWithBrowserFallback(
   try {
     stopAllVoicePlayback(callbacks?.source);
     const myToken = ++activeSpeechToken;
-    const chunks = splitSpeechChunks(clean.slice(0, 24000));
+    const chunks = splitSpeechChunks(clean.slice(0, 24000), 175, 36);
+    if (chunks.length === 0) return false;
     const hasDevanagari = /[\u0900-\u097F]/.test(clean);
     let matchedVoice = pickBestSpeechVoice(lang, clean, voiceStyle, false);
     let fallbackRetriedForChunk = false;
@@ -956,6 +1003,17 @@ export function speakWithBrowserFallback(
     let idx = 0;
     let started = false;
     activeCallbacks = { onEnd: callbacks?.onEnd };
+
+    const scheduleNextChunk = (delayMs: number) => {
+      if (pendingBrowserSpeechTimer !== null) {
+        clearTimeout(pendingBrowserSpeechTimer);
+        pendingBrowserSpeechTimer = null;
+      }
+      pendingBrowserSpeechTimer = setTimeout(() => {
+        pendingBrowserSpeechTimer = null;
+        speakNextChunk();
+      }, delayMs);
+    };
 
     const speakNextChunk = () => {
       if (myToken !== activeSpeechToken) return;
@@ -1003,11 +1061,16 @@ export function speakWithBrowserFallback(
         if (chunkFinished || myToken !== activeSpeechToken) return;
         chunkFinished = true;
         fallbackRetriedForChunk = false;
-        speakNextChunk();
+        // Brief gap between chunks prevents Android Chrome from dropping queued utterances
+        scheduleNextChunk(40);
       };
-      utterance.onerror = () => {
+      utterance.onerror = (ev: SpeechSynthesisErrorEvent) => {
         if (chunkFinished || myToken !== activeSpeechToken) return;
         chunkFinished = true;
+        const errCode = String(ev?.error || '').toLowerCase();
+        if (errCode === 'interrupted' || errCode === 'canceled' || errCode === 'cancelled') {
+          return;
+        }
         // If native ne-NP failed because device lacks Nepali TTS pack, try closest Devanagari fallback once
         if (!matchedVoice && !fallbackRetriedForChunk && (hasDevanagari || lang === 'ne')) {
           const altVoice = pickBestSpeechVoice(lang, clean, voiceStyle, true);
@@ -1015,12 +1078,12 @@ export function speakWithBrowserFallback(
             fallbackRetriedForChunk = true;
             matchedVoice = altVoice;
             idx = Math.max(0, currentChunkIdx);
-            speakNextChunk();
+            scheduleNextChunk(60);
             return;
           }
         }
         if (idx < chunks.length) {
-          speakNextChunk();
+          scheduleNextChunk(40);
         } else {
           if (activeCallbacks?.onEnd === callbacks?.onEnd) {
             activeCallbacks = null;
@@ -1030,8 +1093,10 @@ export function speakWithBrowserFallback(
         }
       };
 
-      if (window.speechSynthesis.paused) {
+      try {
         window.speechSynthesis.resume();
+      } catch {
+        // ignore resume error on browsers where resume is unsupported
       }
       window.speechSynthesis.speak(utterance);
     };
@@ -1043,7 +1108,8 @@ export function speakWithBrowserFallback(
     });
     callbacks?.onStart?.();
     started = true;
-    speakNextChunk();
+    // Wait 80ms after cancel() so Android Chrome does not silently drop the first utterance
+    scheduleNextChunk(80);
     return true;
   } catch {
     notifyActiveSpeechState({ isSpeaking: false, label: '' });

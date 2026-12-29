@@ -80,9 +80,13 @@ import { ensurePdfDafaShardLoaded } from '../services/tursoSummaryStore';
 import {
   DAFA_FINDER_RULES,
   detectCompoundFolderScope,
+  docTokenMatchScore,
   extractAllDafaOrSectionParams,
+  extractBsYears,
   extractDafaOrSectionParam,
   findExactSectionRowsInDocs,
+  isGenericDocWord,
+  normalizeDocTokenForMatch,
   pairCrossLawDocsAndRows,
   type ExtractedSectionParam,
 } from './dafaFinderRules';
@@ -262,15 +266,27 @@ function scoreSingleDocumentAgainstClause(
   if (!cleanClause || documents.length === 0) return null;
 
   const translit = transliterateRomanQuestionTokens(cleanClause) || cleanClause;
+  const asciiTranslit = toAsciiDigits(nepaliWordsToDigits(translit));
   const mappedQ = normalizeSearchText(
-    toAsciiDigits(nepaliWordsToDigits(translit))
-      .replace(/(?:दफा|धारा|अनुसूची|उपदफा|उपधारा|पृष्ठ|पेज|page|section|article)\s*[०-९0-9]+[क-ह]?/giu, ' ')
+    asciiTranslit.replace(
+      /(?:दफा|धारा|अनुसूची|अनुसुची|उपदफा|उपधारा|उपनियम|पृष्ठ|पेज|page|section|article)\s*[-–—:]?\s*[०-९0-9]+[क-ह]?/giu,
+      ' '
+    )
   );
   const qFolded = foldNepaliPhonetic(mappedQ);
-  const qCompact = qFolded.replace(/\s+/g, '');
+  const qDocNorm = normalizeDocTokenForMatch(mappedQ);
+  const qCompact = qDocNorm.replace(/\s+/g, '');
   const qTokens = toCoreTitleTokensLocal(mappedQ);
-  const qYears = Array.from(new Set(mappedQ.match(/\b(?:19|20)\d{2}\b/g) || []));
-  const queryDocType = inferInstrumentTypeFromText(mappedQ);
+  const qYears = extractBsYears(mappedQ);
+  let queryDocType = inferInstrumentTypeFromText(mappedQ);
+  // Treat standalone "नियम ५" / "वन नियम ५" as rules preference when no ऐन/संहिता/संविधान is present.
+  if (
+    !queryDocType &&
+    /(?:^|\s)(?:नियम|उपनियम)\s*[-–—:]?\s*\d{1,4}/u.test(asciiTranslit) &&
+    !/(?:ऐन|संहिता|संविधान|संबिधान)/u.test(asciiTranslit)
+  ) {
+    queryDocType = 'rules';
+  }
 
   // Guard: bare generic category ("ऐन", "नियमावली", "ऐन भित्र") with 0 substantive title tokens must NOT trigger Tier-1 PDF lock
   if (qTokens.length === 0 && queryDocType !== 'constitution') {
@@ -285,11 +301,15 @@ function scoreSingleDocumentAgainstClause(
     const baseTitle = stripFileExtAndDateTail(doc.filename);
     const fileNorm = normalizeSearchText(toAsciiDigits(baseTitle));
     const fileFolded = foldNepaliPhonetic(fileNorm);
-    const fileCompact = fileFolded.replace(/\s+/g, '');
+    const fileDocNorm = normalizeDocTokenForMatch(baseTitle);
+    const fileDocNoSpace = fileDocNorm.replace(/\s+/g, '');
+    const fileDocToks = fileDocNorm.split(/\s+/).filter(Boolean);
+    const fileCompact = fileDocNoSpace;
     const titleCoreTokens = toCoreTitleTokensLocal(baseTitle);
-    const titleCoreCompact = titleCoreTokens.map(t => foldNepaliPhonetic(t)).join('');
+    const titleCoreDocNorm = titleCoreTokens.map(t => normalizeDocTokenForMatch(t)).filter(Boolean);
+    const titleCoreNoSpace = titleCoreDocNorm.join('');
     const fileDocType = inferInstrumentTypeFromText(doc.filename);
-    const fileYears = Array.from(new Set(toAsciiDigits(doc.filename).match(/\b(?:19|20)\d{2}\b/g) || []));
+    const fileYears = extractBsYears(doc.filename);
     const isLinking = isLinkingCompendiumFolder(doc.folderId || doc.folderName || doc.path);
 
     let score = 0;
@@ -302,48 +322,88 @@ function scoreSingleDocumentAgainstClause(
 
     let matchedTitleTokenCount = 0;
     const matchedQuerySet = new Set<string>();
+    const matchedTitleIndices = new Set<number>();
 
-    for (const tTok of titleCoreTokens) {
-      const tf = foldNepaliPhonetic(tTok);
-      const hitQ = qTokens.find(qt => {
-        const qf = foldNepaliPhonetic(qt);
-        return (
-          qt === tTok ||
-          (tf &&
-            qf &&
-            (qf === tf ||
-              (tf.length >= 3 && qf.includes(tf)) ||
-              (qf.length >= 3 && tf.includes(qf))))
-        );
-      });
-      if (hitQ) {
-        const qf = foldNepaliPhonetic(hitQ);
-        matchedTitleTokenCount++;
-        if (hitQ === tTok || qf === tf || Math.abs(qf.length - tf.length) <= 2) {
-          matchedQuerySet.add(hitQ);
-        }
-        score += 78;
-      } else if (tf.length >= 4 && qCompact.includes(tf)) {
-        matchedTitleTokenCount++;
-        score += 65;
-      }
-    }
-
+    // First pass: score each query token against the document title using Branch-2
+    // whole-word (len <= 3), nospace (len >= 4), edit-dist <= 1 (len >= 5), & compound split-half (len >= 6).
     for (const qt of qTokens) {
-      if (matchedQuerySet.has(qt)) continue;
-      const qf = foldNepaliPhonetic(qt);
-      if (qf.length >= 3 && titleCoreCompact.includes(qf)) {
+      const qn = normalizeDocTokenForMatch(qt).replace(/\s+/g, '');
+      if (!qn || qn.length < 2) continue;
+
+      const matchRatio = docTokenMatchScore(qt, fileDocNorm, fileDocNoSpace, fileDocToks);
+      if (matchRatio > 0) {
         matchedQuerySet.add(qt);
-        score += 24;
-      }
-      if (/^[a-z]+$/i.test(qt)) {
+        const weight = isGenericDocWord(qt) ? 40 : 200;
+        score += Math.round(weight * matchRatio);
+
+        // Credit every title core token covered by this query token (so "नावजाच" covers both "नाप" and "जाँच")
+        titleCoreTokens.forEach((tTok, idx) => {
+          const tn = normalizeDocTokenForMatch(tTok).replace(/\s+/g, '');
+          if (!tn) return;
+          if (tn === qn) {
+            matchedTitleIndices.add(idx);
+          } else if (qn.length >= 4 && tn.length >= 2) {
+            // Check exact substring for compound queries like "नापजाच" -> covers "नाप" + "जाँच"
+            if (qn.includes(tn)) {
+              matchedTitleIndices.add(idx);
+            } else if (qn.length >= 6 && docTokenMatchScore(tTok, qDocNorm, qCompact, qDocNorm.split(/\s+/).filter(Boolean)) > 0) {
+              matchedTitleIndices.add(idx);
+            } else if (matchRatio < 1.0 && tn.length <= 4 && qn.length >= 6) {
+              // For fuzzy split-half match (e.g. "नावजाच" vs "नाप" + "जाँच"), credit the adjacent pair
+              const prev = titleCoreTokens[idx - 1] ? normalizeDocTokenForMatch(titleCoreTokens[idx - 1]).replace(/\s+/g, '') : '';
+              const next = titleCoreTokens[idx + 1] ? normalizeDocTokenForMatch(titleCoreTokens[idx + 1]).replace(/\s+/g, '') : '';
+              if (
+                (next && docTokenMatchScore(qn, `${tn} ${next}`, `${tn}${next}`, [tn, next]) > 0) ||
+                (prev && docTokenMatchScore(qn, `${prev} ${tn}`, `${prev}${tn}`, [prev, tn]) > 0)
+              ) {
+                matchedTitleIndices.add(idx);
+              }
+            }
+          }
+        });
+      } else if (/^[a-z]+$/i.test(qt)) {
         const rTok = canonicalizeRomanToken(qt);
         if (rTok && fileFolded.includes(rTok)) {
-          score += 25;
+          matchedQuerySet.add(qt);
+          score += 55;
         }
       }
     }
 
+    // Second pass: catch any title core token directly present in qTokens/qCompact (e.g. 2-char distinctive tokens)
+    titleCoreTokens.forEach((tTok, idx) => {
+      if (matchedTitleIndices.has(idx)) return;
+      const tn = normalizeDocTokenForMatch(tTok).replace(/\s+/g, '');
+      if (!tn) return;
+      const hitQ = qTokens.find(qt => {
+        const qn = normalizeDocTokenForMatch(qt).replace(/\s+/g, '');
+        if (!qn) return false;
+        if (qn === tn) return true;
+        // Never allow short tokens (len <= 3, like "वन"/"बन") to falsely substring-match longer words like "सम्बन्धी"
+        if (tn.length <= 3 || qn.length <= 3) return false;
+        return qn.includes(tn) || tn.includes(qn);
+      });
+      if (hitQ) {
+        matchedTitleIndices.add(idx);
+        matchedQuerySet.add(hitQ);
+        score += isGenericDocWord(tTok) ? 25 : 78;
+      } else if (tn.length >= 4 && qCompact.includes(tn)) {
+        matchedTitleIndices.add(idx);
+        score += isGenericDocWord(tTok) ? 20 : 65;
+      }
+    });
+
+    // Small boost when a distinctive query token hits the compact title core without spaces
+    for (const qt of qTokens) {
+      if (matchedQuerySet.has(qt)) continue;
+      const qn = normalizeDocTokenForMatch(qt).replace(/\s+/g, '');
+      if (qn.length >= 4 && titleCoreNoSpace.includes(qn)) {
+        matchedQuerySet.add(qt);
+        score += isGenericDocWord(qt) ? 20 : 60;
+      }
+    }
+
+    matchedTitleTokenCount = matchedTitleIndices.size;
     const unmatchedTitle = Math.max(0, titleCoreTokens.length - matchedTitleTokenCount);
     score -= unmatchedTitle * 10;
 
@@ -360,16 +420,21 @@ function scoreSingleDocumentAgainstClause(
     if (qYears.length > 0) {
       if (qYears.some(y => fileYears.includes(y))) {
         exactYearHit = true;
-        score += 185;
+        score += 250;
       } else if (fileYears.length > 0) {
-        score -= 160;
+        score -= 120;
       }
     }
 
     score += isLinking ? -40 : 85;
 
     const isConstitutionHit = queryDocType === 'constitution' && fileDocType === 'constitution';
-    const hasCoreHit = matchedTitleTokenCount >= 1 || isConstitutionHit || (docTypeMatches && exactYearHit);
+    const hasDistinctiveQueryMatch = Array.from(matchedQuerySet).some(qt => !isGenericDocWord(qt));
+    const hasCoreHit =
+      matchedTitleTokenCount >= 1 ||
+      hasDistinctiveQueryMatch ||
+      isConstitutionHit ||
+      (docTypeMatches && exactYearHit);
     if (!hasCoreHit) continue;
 
     const totalCore = titleCoreTokens.length;
@@ -379,8 +444,10 @@ function scoreSingleDocumentAgainstClause(
       (isConstitutionHit ||
         exactTitleMatch ||
         (docTypeMatches && exactYearHit) ||
-        (docTypeMatches && matchedTitleTokenCount >= 1 && (coverage >= 0.5 || matchedTitleTokenCount >= 2)) ||
-        (exactYearHit && matchedTitleTokenCount >= 1 && coverage >= 0.4));
+        (docTypeMatches &&
+          (matchedTitleTokenCount >= 1 || hasDistinctiveQueryMatch) &&
+          (coverage >= 0.45 || matchedTitleTokenCount >= 2 || score >= 440)) ||
+        (exactYearHit && (matchedTitleTokenCount >= 1 || hasDistinctiveQueryMatch) && coverage >= 0.4));
 
     const residualTokens = qTokens.filter(
       qt =>

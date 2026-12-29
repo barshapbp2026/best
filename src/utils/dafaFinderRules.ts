@@ -150,13 +150,24 @@ export function extractAllDafaOrSectionParams(query: string): ExtractedSectionPa
   const numPartPattern =
     '(\\d{1,4})(?:\\s*\\(\\s*(\\d{1,3}|[क-हa-z])\\s*\\)|\\s*(?!र(?=$|[\\s,/\\d०-९]))([कखगघङचछजझञटठडढण])(?![\\u0900-\\u097F])|\\s*(?!(?:or|ra|ma|ko|ka|ki|le)(?![a-z]))([a-z]{1,2})(?![a-z]))?';
   const re = new RegExp(
-    `(?:को\\s+|का\\s+|की\\s+|मा\\s+)?${unitTokenPattern}\\s*(?:नं\\.?|नम्बर|न\\.?)?\\s*${numPartPattern}`,
+    `(?:को\\s+|का\\s+|की\\s+|मा\\s+)?${unitTokenPattern}\\s*(?:नं\\.?|नम्बर|न\\.?|[-–—:])?\\s*${numPartPattern}`,
     'giu'
   );
   const continuationRe = new RegExp(
-    `^\\s*(?:,|/|र|तथा|वा|अनि|ra|and|or|&|-)\\s*(?:${unitTokenPattern}\\s*)?(?:नं\\.?|नम्बर|न\\.?)?\\s*${numPartPattern}`,
+    `^\\s*(?:,|/|र|तथा|वा|अनि|ra|and|or|&|-)\\s*(?:${unitTokenPattern}\\s*)?(?:नं\\.?|नम्बर|न\\.?|[-–—:])?\\s*${numPartPattern}`,
     'iu'
   );
+
+  // Track parenthetical ranges so "(नियम ५ सँग सम्बन्धित)" inside an अनुसूची-५ heading
+  // does not hijack or pollute the primary अनुसूची match.
+  const parenRanges: Array<[number, number]> = [];
+  const parenRe = /\([^()]*\)/g;
+  for (const pm of mapped.matchAll(parenRe)) {
+    const start = pm.index ?? -1;
+    if (start >= 0) parenRanges.push([start, start + pm[0].length]);
+  }
+  const isInsideParens = (idx: number): boolean =>
+    parenRanges.some(([s, e]) => idx >= s && idx < e);
 
   const results: ExtractedSectionParam[] = [];
   const seen = new Set<string>();
@@ -199,13 +210,19 @@ export function extractAllDafaOrSectionParams(query: string): ExtractedSectionPa
   };
 
   let lastConsumedEnd = -1;
+  let hasPrimaryAnusuchi = false;
   for (const m of mapped.matchAll(re)) {
     if (!m[1] || !m[2]) continue;
     const matchStart = m.index ?? 0;
     if (matchStart < lastConsumedEnd) continue;
     const rawUnit = m[1];
+    const matchIsAnu = /अनुसूची|अनुसुची/.test(rawUnit);
+    if (hasPrimaryAnusuchi && !matchIsAnu && isInsideParens(matchStart)) {
+      continue;
+    }
     const ok = pushExtracted(m[0], rawUnit, m[2], m[3] || '', m[4] || '', m[5] || '');
     if (!ok) continue;
+    if (matchIsAnu) hasPrimaryAnusuchi = true;
 
     // Consume conjoined bare numbers referencing the same unit (e.g. "धारा ११ र १२", "दफा ५, ६ र ७")
     let cursor = matchStart + m[0].length;
@@ -362,18 +379,225 @@ export function findExactSectionRowsInDocs(
     }
   }
 
-  // Prefer canonical (non-compendium) rows first if duplicates exist
-  const sortCanonicalFirst = (list: LegalRow[]) =>
-    list.sort((a, b) => {
+  // Prefer canonical (non-compendium) rows first and deduplicate identical law + section + page hits
+  const sortAndDedupCanonicalFirst = (list: LegalRow[]) => {
+    const sorted = list.sort((a, b) => {
       const aComp = isLinkingCompendiumFolder(a.folder_name || a.pdf_path) ? 1 : 0;
       const bComp = isLinkingCompendiumFolder(b.folder_name || b.pdf_path) ? 1 : 0;
       if (aComp !== bComp) return aComp - bComp;
       return (a.order_index || 0) - (b.order_index || 0);
     });
+    const out: LegalRow[] = [];
+    const seen = new Set<string>();
+    for (const row of sorted) {
+      const cKey = canonicalPdfKey(row.pdf_name || row.pdf_path);
+      const secKey = param.isAnusuchi
+        ? `A:${normalizeAnusuchiLookupKey(row.anusuchi_id || row.section_id || row.title_name || '')}`
+        : `S:${normalizeSectionLookupKey(row.section_id || '')}`;
+      const pageKey = toAsciiDigits(String(row.title_page || row.anusuchi_print_page || '')).trim();
+      const dedupKey = `${cKey}|${secKey}|${pageKey}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+      out.push(row);
+    }
+    return out;
+  };
 
-  if (exactMatches.length > 0) return sortCanonicalFirst(exactMatches);
-  if (baseMatches.length > 0) return sortCanonicalFirst(baseMatches);
+  if (exactMatches.length > 0) return sortAndDedupCanonicalFirst(exactMatches);
+  if (baseMatches.length > 0) return sortAndDedupCanonicalFirst(baseMatches);
   return [];
+}
+
+/**
+ * Generic Nepali legal instrument/modifier words weighted lower than distinctive law names
+ * during typo-tolerant document ranking (ported from dafa-branch-2).
+ */
+export const GENERIC_DOC_WORDS = new Set<string>([
+  'ऐन',
+  'नियमावली',
+  'नियमाबली',
+  'नियम',
+  'निर्देशिका',
+  'कार्यविधि',
+  'कार्यबिधि',
+  'कार्बबिधि',
+  'अध्यादेश',
+  'कानुन',
+  'संहिता',
+  'संविधान',
+  'संबिधान',
+  'नेपाल',
+  'नेपालको',
+  'सम्बन्धी',
+  'सम्बन्धि',
+  'संशोधन',
+  'संसोधन',
+  'पहिलो',
+  'दोस्रो',
+  'तेस्रो',
+  'तेश्रो',
+  'पूरा',
+  'पुरा',
+  'कागजात',
+  'संगालो',
+  'सङ्गालो',
+]);
+
+/**
+ * Normalizes a Nepali string for doc-title matching:
+ * ASCII digits, phonetic folding (व->ब, श/ष->स, ी->ि, ू->ु, ण->न), strips anusvara/chandrabindu (ं, ँ)
+ * so "नापजाँच" / "नावजाच" / "सम्बन्धी" match consistently across voice-typing errors.
+ */
+export function normalizeDocTokenForMatch(raw: string): string {
+  return foldNepaliPhonetic(normalizeSearchText(toAsciiDigits(raw || '')))
+    .replace(/[\u0901\u0902\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[^\u0900-\u097Fa-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const FOLDED_GENERIC_DOC_WORDS = new Set<string>(
+  Array.from(GENERIC_DOC_WORDS).map(w => normalizeDocTokenForMatch(w))
+);
+
+export function isGenericDocWord(tok: string): boolean {
+  const n = normalizeDocTokenForMatch(tok);
+  return !n || GENERIC_DOC_WORDS.has(tok) || FOLDED_GENERIC_DOC_WORDS.has(n);
+}
+
+/**
+ * Extracts 4-digit BS years (1900–2199) after converting Devanagari digits to ASCII.
+ */
+export function extractBsYears(raw: string): string[] {
+  const ascii = toAsciiDigits(raw || '');
+  return Array.from(new Set(ascii.match(/\b(?:19|20|21)\d{2}\b/g) || []));
+}
+
+/**
+ * Bounded Levenshtein edit distance (capped at 3 when length diff > maxDist or distance exceeds maxDist).
+ */
+export function editDistanceBounded(a: string, b: string, maxDist = 2): number {
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  if (Math.abs(la - lb) > maxDist) return maxDist + 1;
+  if (la === 0) return lb;
+  if (lb === 0) return la;
+
+  let prev = new Array<number>(lb + 1);
+  let curr = new Array<number>(lb + 1);
+  for (let j = 0; j <= lb; j++) prev[j] = j;
+
+  for (let i = 1; i <= la; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lb; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[lb];
+}
+
+/**
+ * Returns a [0..1] match score for one normalized query token against a normalized document title.
+ * - len <= 3: whole-word match only (so "वन"/"बन" never falsely matches "सम्बन्धी"/"सबनधी").
+ * - len >= 4: phrase or no-space substring match.
+ * - len >= 5: edit distance <= 1 against any individual title token (0.9).
+ * - len >= 6: split-half compound match (handles voice words like "नावजाच" <-> "नाप जाँच", 0.85).
+ */
+export function docTokenMatchScore(
+  qTokRaw: string,
+  titleNorm: string,
+  titleNoSpace: string,
+  titleToks: string[]
+): number {
+  const q = normalizeDocTokenForMatch(qTokRaw).replace(/\s+/g, '');
+  if (!q || q.length < 2) return 0;
+
+  if (titleToks.includes(q)) return 1.0;
+  if (q.length <= 3) return 0;
+
+  if (titleNorm.includes(q) || titleNoSpace.includes(q)) return 1.0;
+
+  if (q.length >= 5) {
+    for (const tt of titleToks) {
+      if (tt.length >= 4 && editDistanceBounded(q, tt, 1) <= 1) {
+        return 0.9;
+      }
+    }
+  }
+
+  if (q.length >= 6) {
+    // Check adjacent pairs concatenated (e.g. "नाप" + "जाच" = "नापजाच" vs "नावजाच", dist 1)
+    for (let i = 0; i < titleToks.length - 1; i++) {
+      const joined = titleToks[i] + titleToks[i + 1];
+      if (joined.length >= 5 && editDistanceBounded(q, joined, 1) <= 1) {
+        return 0.9;
+      }
+    }
+    // Check split-half matching (try center split ±1 for uneven compound words)
+    const mid = Math.floor(q.length / 2);
+    const splitCandidates = mid >= 3 ? [mid, mid - 1, mid + 1] : [mid];
+    for (const cut of splitCandidates) {
+      if (cut < 2 || q.length - cut < 2) continue;
+      const h1 = q.slice(0, cut);
+      const h2 = q.slice(cut);
+      const matchHalf = (h: string): boolean => {
+        if (h.length <= 3) {
+          return (
+            titleToks.includes(h) ||
+            titleToks.some(tt => tt.length >= 2 && tt.length <= 4 && editDistanceBounded(h, tt, 1) <= 1)
+          );
+        }
+        return (
+          titleNoSpace.includes(h) ||
+          titleToks.some(tt => tt.length >= 3 && editDistanceBounded(h, tt, 1) <= 1)
+        );
+      };
+      if (matchHalf(h1) && matchHalf(h2)) return 0.85;
+    }
+  }
+
+  return 0;
+}
+
+/**
+ * Scores a document title against a full query using generic-word downweighting,
+ * typo-tolerant compound matching, and BS year bonus (+250) / mismatch penalty (-120).
+ */
+export function scoreDocTitleRelevance(query: string, title: string): number {
+  const qNorm = normalizeDocTokenForMatch(query);
+  const tNorm = normalizeDocTokenForMatch(title);
+  if (!qNorm || !tNorm) return 0;
+  const tNoSpace = tNorm.replace(/\s+/g, '');
+  const tToks = tNorm.split(/\s+/).filter(Boolean);
+  const qToks = qNorm
+    .split(/\s+/)
+    .filter(t => t.length >= 2 && !/^\d+$/.test(t));
+
+  let score = 0;
+  for (const qt of qToks) {
+    const m = docTokenMatchScore(qt, tNorm, tNoSpace, tToks);
+    if (m > 0) {
+      score += (isGenericDocWord(qt) ? 40 : 200) * m;
+    }
+  }
+
+  const qYears = extractBsYears(query);
+  if (qYears.length > 0) {
+    const tYears = extractBsYears(title);
+    if (qYears.some(y => tYears.includes(y))) score += 250;
+    else score -= 120;
+  }
+  return Math.round(score);
 }
 
 export interface CrossLawPairedDocHit {
@@ -392,19 +616,28 @@ function getDocRoleFromFolder(folderIdOrName: string): CrossLawPairedDocHit['rol
   return 'other';
 }
 
-function scoreDocTopicRelevance(doc: DocumentSummary, foldedTopicTokens: string[]): number {
-  const titleFold = foldNepaliPhonetic(normalizeSearchText(toAsciiDigits(doc.filename)));
+function scoreDocTopicRelevance(doc: DocumentSummary, foldedTopicTokens: string[], queryYears: string[] = []): number {
+  const titleNorm = normalizeDocTokenForMatch(doc.filename);
+  const titleNoSpace = titleNorm.replace(/\s+/g, '');
+  const titleToks = titleNorm.split(/\s+/).filter(Boolean);
   let score = 0;
   for (const tok of foldedTopicTokens) {
     if (!tok || tok.length < 2) continue;
-    if (titleFold.includes(tok)) {
-      score += 100 + Math.min(40, tok.length * 4);
+    const m = docTokenMatchScore(tok, titleNorm, titleNoSpace, titleToks);
+    if (m > 0) {
+      const weight = isGenericDocWord(tok) ? 40 : 200;
+      score += weight * m + Math.min(40, tok.length * 4) * m;
     }
+  }
+  if (queryYears.length > 0) {
+    const docYears = extractBsYears(doc.filename);
+    if (queryYears.some(y => docYears.includes(y))) score += 250;
+    else if (docYears.length > 0) score -= 120;
   }
   if (!isLinkingCompendiumFolder(doc.folderId || doc.folderName || doc.path)) {
     score += 20;
   }
-  return score;
+  return Math.round(score);
 }
 
 /**
@@ -431,6 +664,7 @@ export function pairCrossLawDocsAndRows(params: {
   const maxSecsPerDoc = DAFA_FINDER_RULES.scopeLockPolicy.maxCrossLawSectionsPerDoc || 3;
   const pairedDocs: CrossLawPairedDocHit[] = [];
 
+  const queryYears = extractBsYears(params.query);
   for (const prefix of params.folderPrefixes) {
     const asciiPrefix = toAsciiDigits(prefix).replace(/\.+$/, '');
     const candidates = params.documents
@@ -438,8 +672,8 @@ export function pairCrossLawDocsAndRows(params: {
         const df = toAsciiDigits(d.folderId || d.folderName || '').replace(/\.+$/, '');
         return df === asciiPrefix || df.startsWith(`${asciiPrefix}.`) || df.startsWith(asciiPrefix);
       })
-      .map(doc => ({ doc, score: scoreDocTopicRelevance(doc, foldedTopics) }))
-      .filter(x => x.score >= 100)
+      .map(doc => ({ doc, score: scoreDocTopicRelevance(doc, foldedTopics, queryYears) }))
+      .filter(x => x.score >= 120)
       .sort((a, b) => b.score - a.score)
       .slice(0, maxDocsPerFolder);
 
