@@ -5,7 +5,7 @@ pages_build_output_dir = "./public"
 # Non-secret environment variables (safe to commit)
 [vars]
 PROMPT_VERSION = "v1"
-ALLOWED_ORIGINS = "https://nepaldafa.pages.dev"
+ALLOWED_ORIGINS = "https://dafa-branch-2.merodafa.pages.dev,https://merodafa.pages.dev,https://mydafa.pages.app"
 
 # D1 binding — matches env.DB in functions/api/ask-ai-cache.js & ask-ai-generate.js
 [[d1_databases]]
