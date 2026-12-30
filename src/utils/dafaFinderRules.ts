@@ -350,7 +350,7 @@ export function findExactSectionRowsInDocs(
   for (const row of scopedRows) {
     const isAnu = isAnusuchiRow(row);
     if (param.isAnusuchi) {
-      if (!isAnu && !row.anusuchi_id) continue;
+      if (!isAnu) continue;
       const anuKey = normalizeAnusuchiLookupKey(row.anusuchi_id || row.section_id || row.title_name || '');
       const targetAnuKey = normalizeAnusuchiLookupKey(`अनुसूची ${param.displayNum}`);
       if (anuKey && targetAnuKey && anuKey === targetAnuKey) {

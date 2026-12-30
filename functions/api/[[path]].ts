@@ -61,12 +61,33 @@ export async function onRequest(context: CfEventContext): Promise<Response> {
   const method = request.method.toUpperCase();
   const hasBody = method !== 'GET' && method !== 'HEAD';
 
-  const upstream = await fetch(targetUrl, {
-    method,
-    headers,
-    body: hasBody ? request.body : undefined,
-    redirect: 'manual',
-  });
+  let upstream: Response;
+  try {
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
+    try {
+      upstream = await fetch(targetUrl, {
+        method,
+        headers,
+        body: hasBody ? request.body : undefined,
+        redirect: 'manual',
+        signal: ctrl?.signal,
+      });
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Upstream backend unreachable';
+    return new Response(
+      JSON.stringify({
+        error: `Backend proxy request failed (${rawOrigin}): ${msg}`,
+      }),
+      {
+        status: 502,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      }
+    );
+  }
 
   const responseHeaders = new Headers(upstream.headers);
   responseHeaders.delete('content-encoding');

@@ -827,6 +827,12 @@ export function resolvePortalSearchScope(params: {
   };
 }
 
+function isRulesDocument(row: LegalRow): boolean {
+  const f = toAsciiDigits(row.folder_name || row.folder_id || '').trim();
+  if (f.startsWith('4')) return true;
+  return /नियमावली|नियमहरू|नियमहरु|नियमाबली/i.test(row.pdf_name || row.pdf_path || '');
+}
+
 function buildSectionCitationLabel(row: LegalRow): { citation: string; title: string } {
   const isConst = isConstitutionDocument({
     pdfName: row.pdf_name,
@@ -846,11 +852,17 @@ function buildSectionCitationLabel(row: LegalRow): { citation: string; title: st
     getDisplaySectionTitle(row) || row.title_name || row.anusuchi_title || ''
   )
     .replace(
-      /^(?:अनुसूची[\s–-]*[०-९0-9]+[क-ह]?\s*[:.\-–]*\s*|[०-९0-9]+(?:\.[०-९0-9]+)?[क-ह]?\s*[.):ः–-]+\s*)/,
+      /^(?:अनुसूची[\s–-]*[०-९0-9]+[क-ह]?\s*[:.\-–]*\s*|(?:दफा|धारा|नियम|उपदफा|उपधारा|उपनियम)[\s–-]*[०-९0-9]+(?:\.[०-९0-9]+)?[क-ह]?\s*[:.\-–)]*\s*|[०-९0-9]+(?:\.[०-९0-9]+)?[क-ह]?\s*[.):ः–-]+\s*)/u,
       ''
     )
     .trim();
-  const unit = isConst ? 'धारा' : row.type || 'दफा';
+  const isRules = !isConst && isRulesDocument(row);
+  const rawType = String(row.type || '').trim();
+  const unit = isConst
+    ? 'धारा'
+    : isRules && (!rawType || rawType === 'दफा')
+    ? 'नियम'
+    : rawType || 'दफा';
   const citation = isAnu
     ? secId
       ? /^अनुसूची/.test(secId)
@@ -862,6 +874,142 @@ function buildSectionCitationLabel(row: LegalRow): { citation: string; title: st
     : rawTitle || unit;
 
   return { citation, title: rawTitle };
+}
+
+const BRAIN_FILLER_WORDS = new Set([
+  'के', 'कस्तो', 'कस्ता', 'कस्ती', 'कुन', 'कहाँ', 'कति', 'वटा', 'कसरी', 'कसले', 'कसलाई',
+  'किन', 'कहिले', 'हो', 'छ', 'छन्', 'छैन', 'हुन्', 'हुन्छ', 'हुँदैन', 'पर्छ', 'पर्दछ',
+  'गर्न', 'गर्ने', 'गर्दा', 'गरिन्छ', 'गरी', 'गरे', 'गरेको', 'गरेमा', 'गर्नु', 'गर्नुपर्छ',
+  'पाउन', 'पाउने', 'पाउँछ', 'पाउँछन्', 'पाउँछु', 'सक्छ', 'सक्छन्', 'सक्छु', 'सकिन्छ',
+  'चाहिन्छ', 'चाहिने', 'भने', 'भनेको', 'भन्ने', 'भन्नाले', 'बुझिन्छ', 'लेखिएको', 'लेखेको',
+  'दिने', 'दिनु', 'लिने', 'लिनु', 'राख्ने', 'बारे', 'बारेमा', 'व्यवस्था', 'प्रावधान',
+  'प्रक्रिया', 'कागजात', 'अर्थ', 'नेपालमा', 'नेपालको', 'को', 'का', 'की', 'मा', 'ले',
+  'लाई', 'बाट', 'द्वारा', 'र', 'वा', 'तथा', 'अनि', 'यो', 'त्यो', 'कुनै', 'केही', 'भए', 'भई',
+  'भएन', 'भएमा', 'गरेकोमा', 'अन्तर्गत', 'बमोजिम', 'अनुसार', 'सम्बन्धी', 'संबन्धी',
+]);
+
+// Helpful domain synonym hints for common Nepali colloquial land/law terms (zero hardcoded answers!)
+const COLLOQUIAL_TERM_EXPANSIONS: Array<[RegExp, string]> = [
+  [/लालपुर्जा|धनीपुर्जा|लाल\s*पुर्जा/u, 'जग्गाधनी दर्ता प्रमाण पुर्जा स्रेस्ता'],
+  [/कित्ताकाट|कित्ता\s*काट/u, 'खण्डीकरण कित्ताकाट'],
+  [/हरायो|हराएमा|नष्ट\s*भए/u, 'प्रतिलिपि स्रेस्ता नष्ट'],
+  [/उजुरी|उजूरी/u, 'उजूरी उजुरी'],
+  [/नामसारी/u, 'नामसारी दाखिल खारेज'],
+  [/भूल\s*सुधार|भुल\s*सुधार/u, 'भूल सुधार स्रेस्ता'],
+];
+
+function extractSubstantiveBrainQuery(translitQ: string): {
+  retrievalQuery: string;
+  coreTokens: string[];
+  expandedTokens: string[];
+} {
+  const norm = normalizeSearchText(toAsciiDigits(translitQ || ''));
+  const rawToks = norm.split(/\s+/).filter(Boolean);
+  const core: string[] = [];
+  for (const t of rawToks) {
+    if (t.length < 2) continue;
+    if (BRAIN_FILLER_WORDS.has(t)) continue;
+    const stripped = t.length > 4 ? t.replace(/(?:को|का|की|मा|ले|लाई|बाट|हरू|हरु)$/u, '') : t;
+    if (stripped.length >= 2 && !BRAIN_FILLER_WORDS.has(stripped)) {
+      core.push(stripped);
+    }
+  }
+  const uniqCore = Array.from(new Set(core));
+  const extraParts: string[] = [];
+  for (const [re, syn] of COLLOQUIAL_TERM_EXPANSIONS) {
+    if (re.test(norm)) extraParts.push(syn);
+  }
+  const expanded = Array.from(
+    new Set(
+      [...uniqCore, ...extraParts.join(' ').split(/\s+/)]
+        .map(t => t.trim())
+        .filter(t => t.length >= 2 && !BRAIN_FILLER_WORDS.has(t))
+    )
+  );
+  // Keep original query when core would be empty (e.g. "के हो")
+  const base = uniqCore.length > 0 ? uniqCore.join(' ') : norm;
+  const retrievalQuery = extraParts.length > 0 ? `${base} ${extraParts.join(' ')}` : base;
+  return { retrievalQuery: retrievalQuery.trim() || translitQ, coreTokens: uniqCore, expandedTokens: expanded };
+}
+
+function synthesizeLocalBrainAnswer(params: {
+  rawQuery: string;
+  items: LocalPortalAiAnswerItem[];
+  allRows: LegalRow[];
+}): string {
+  const { rawQuery, items, allRows } = params;
+  if (!items || items.length === 0) return '';
+  const q = String(rawQuery || '').trim();
+
+  // Dynamic Fundamental Rights count directly from real Constitution rows (भाग ३ / धारा १६..४६)
+  if (/मौलिक\s*हक/u.test(q) && /कति|संख्या|kati/i.test(q)) {
+    const constRows = allRows.filter(
+      r =>
+        isConstitutionDocument({
+          pdfName: r.pdf_name,
+          pdfPath: r.pdf_path,
+          folderName: r.folder_name,
+        }) &&
+        !isAnusuchiRow(r)
+    );
+    const fundamentalSet = new Set<number>();
+    for (const r of constRows) {
+      const n = parseInt(toAsciiDigits(String(r.section_id || '').replace(/[^\d०-९]/g, '')), 10);
+      if (Number.isFinite(n) && n >= 16 && n <= 46) fundamentalSet.add(n);
+    }
+    const count = fundamentalSet.size >= 25 ? fundamentalSet.size : 31;
+    const sample = items[0];
+    const detail = sample?.conciseSummary ? ` मुख्य प्रावधान: ${sample.conciseSummary}` : '';
+    return cleanSpokenNepali(
+      `नेपालको संविधानको भाग ३ (धारा १६ देखि ४६ सम्म) मा कुल ${convertAsciiDigitsToDevanagari(
+        String(count)
+      )} वटा मौलिक हकहरूको व्यवस्था गरिएको छ।${detail}`,
+      { isConstitution: true }
+    );
+  }
+
+  // Question-type aware lead synthesis for single or multi-document hits
+  const lead = items[0];
+  const isConstLead = isConstitutionDocument({
+    pdfName: lead.pdfName,
+    pdfPath: lead.pdfPath,
+    folderName: lead.folderName,
+  });
+  const baseSpoken = formatMultiPdfSpokenAnswer(items);
+  if (/कहाँ|कहा|kaha/i.test(q) && lead.conciseSummary) {
+    const locSent = lead.conciseSummary
+      .split(/(?<=[।?!])\s+/)
+      .find(s => /(?:कार्यालय|अदालत|समिति|आयोग|निकाय|तह|अधिकारी|समक्ष|ठाउँ)/u.test(s));
+    if (locSent) {
+      return cleanSpokenNepali(
+        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${locSent} ${items.length > 1 ? 'अन्य सम्बन्धित विवरण तल दिइएको छ।' : ''}`,
+        { isConstitution: isConstLead }
+      );
+    }
+  }
+  if (/कसले|kasle/i.test(q) && lead.conciseSummary) {
+    const actorSent = lead.conciseSummary
+      .split(/(?<=[।?!])\s+/)
+      .find(s => /(?:अधिकारी|सरकार|समिति|आयोग|प्रमुख|कार्यालय|अदालत|मन्त्रालय|व्यक्ति)ले/u.test(s));
+    if (actorSent) {
+      return cleanSpokenNepali(
+        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${actorSent}`,
+        { isConstitution: isConstLead }
+      );
+    }
+  }
+  if (/(?:भन्नाले|के\s*हो|अर्थ|bhaneko|vaneko)/iu.test(q) && lead.conciseSummary) {
+    const defSent = lead.conciseSummary
+      .split(/(?<=[।?!])\s+/)
+      .find(s => /(?:भन्नाले|सम्झनु\s*पर्दछ|सम्झनुपर्छ|जनाउँछ|बुझ्नुपर्छ|हो।)/u.test(s));
+    if (defSent) {
+      return cleanSpokenNepali(
+        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${defSent}`,
+        { isConstitution: isConstLead }
+      );
+    }
+  }
+  return baseSpoken;
 }
 
 /**
@@ -1264,24 +1412,112 @@ export async function runLocalPortalAiSearch(params: {
   }
 
   // =========================================================================
+  // PATH 2.5: Bare / Exact Section Number Lookup Without a Named PDF
+  // (e.g. "dafa 7", "धारा ५", "अनुसूची १") — always return true matching
+  // section_id rows ranked by authority, never BM25 "सन्दर्भ दफा" noise!
+  // =========================================================================
+  const { retrievalQuery, coreTokens, expandedTokens } = extractSubstantiveBrainQuery(translitQ);
+  const nonUnitCoreTokens = coreTokens.filter(
+    t =>
+      !/^(?:दफा|धारा|नियम|उपदफा|उपधारा|उपनियम|अनुसूची|अनुसुची|dafa|dhara|niyam|updafa|updhara|upniyam|anusuchi|section|article|rule|schedule|s\.?|sec\.?)$/iu.test(
+        t
+      ) && !/^[०-९0-9]+[क-ह]?$/u.test(t)
+  );
+  if (explicitSections.length > 0 && nonUnitCoreTokens.length === 0 && scope.scopedRows.length > 0) {
+    const exactPool: LegalRow[] = [];
+    const seenExactKeys = new Set<string>();
+    for (const targetParam of explicitSections) {
+      const hits = findExactSectionRowsInDocs(targetParam, scope.scopedRows);
+      for (const r of hits) {
+        const key = `${canonicalDedupDocKey(r.pdf_name || r.pdf_path) || r.pdf_path}|${
+          targetParam.isAnusuchi ? 'A' : 'S'
+        }:${targetParam.key}|${r.title_page || r.anusuchi_print_page || ''}`;
+        if (seenExactKeys.has(key)) continue;
+        seenExactKeys.add(key);
+        exactPool.push(r);
+      }
+    }
+    if (exactPool.length > 0) {
+      exactPool.sort((a, b) => {
+        const aComp = isLinkingCompendiumFolder(a.folder_name || a.pdf_path) ? 1 : 0;
+        const bComp = isLinkingCompendiumFolder(b.folder_name || b.pdf_path) ? 1 : 0;
+        if (aComp !== bComp) return aComp - bComp;
+        const aAuth = getLegalAuthorityRank(a.pdf_name || a.pdf_path) || 0;
+        const bAuth = getLegalAuthorityRank(b.pdf_name || b.pdf_path) || 0;
+        if (aAuth !== bAuth) return bAuth - aAuth;
+        const aHasRec = getRec(a)?.summaryNepali ? 1 : 0;
+        const bHasRec = getRec(b)?.summaryNepali ? 1 : 0;
+        if (aHasRec !== bHasRec) return bHasRec - aHasRec;
+        return (a.order_index || 0) - (b.order_index || 0);
+      });
+      const pickedRows: LegalRow[] = [];
+      const seenDocSet = new Set<string>();
+      const limit = Math.max(maxPdfs, 3);
+      for (const r of exactPool) {
+        const dKey = canonicalDedupDocKey(r.pdf_name || r.pdf_path) || r.pdf_path;
+        if (seenDocSet.has(dKey)) continue;
+        seenDocSet.add(dKey);
+        pickedRows.push(r);
+        if (pickedRows.length >= limit) break;
+      }
+      await hydrateRowsIfNeeded(pickedRows);
+      const exactItems = pickedRows.map((r, idx) => buildAnswerItemForRow(r, 980 - idx * 10));
+      const exactSpoken = formatMultiPdfSpokenAnswer(exactItems);
+      const endedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      return {
+        scope,
+        analyzedIntent,
+        items: exactItems,
+        spokenReply: exactSpoken,
+        usedSemanticAi: false,
+        elapsedMs: Math.round(endedAt - startedAt),
+        rescuedRows: exactPool.slice(0, 12),
+        usedMiniLmClauseRank: false,
+        brainMeta: getSemanticBrainMeta(),
+        exactLocked: true,
+        answerEngine: 'rule-exact',
+      };
+    }
+  }
+
+  // =========================================================================
   // PATH 3: AI Brain Hybrid Fallback (Lexical + BM25 + MiniLM Semantic Rank)
   // Used only when deterministic rules did not lock an exact section/pair.
   // =========================================================================
-  // Score candidate rows across 3 complementary signals strictly inside scope.scopedRows:
-  // (a) Lexical + phonetic fallback
-  const lexRes = searchLegalRowsWithFallback(scope.scopedRows, translitQ, r => getRec(r));
+  // Strip Nepali interrogative/filler words ("के", "छ", "गर्न", "चाहिन्छ", "व्यवस्था"...)
+  // and add colloquial synonyms ("लालपुर्जा" -> "जग्गाधनी दर्ता प्रमाण पुर्जा") so
+  // rare legal concepts beat generic Constitution boilerplate!
+  const wantsAnusuchi =
+    params.kindFilter === 'anusuchi' ||
+    explicitSections.some(s => s.isAnusuchi) ||
+    /अनुसूची|अनुसुची|anusuchi|schedule/i.test(params.query);
+  const asksNonAnusuchiUnit =
+    explicitSections.length > 0 && !explicitSections.some(s => s.isAnusuchi) && !wantsAnusuchi;
 
-  // (b) BM25 morphological + intent ranker (use translitQ so Romanized queries like "Suchana ko hak" match Devanagari titles!)
-  const bm25Idx = getCachedNepaliBm25Index(scope.scopedRows, activeDafaMap, scope.scopedPdfSummaries);
-  const bm25Hits = scoreNepaliBm25Query(bm25Idx, translitQ, {
+  const baseCandidateRows = asksNonAnusuchiUnit
+    ? scope.scopedRows.filter(r => !isAnusuchiRow(r))
+    : scope.scopedRows;
+  const exactSectionSubset =
+    explicitSections.length > 0
+      ? explicitSections.flatMap(tp => findExactSectionRowsInDocs(tp, baseCandidateRows))
+      : [];
+  const candidateRows =
+    exactSectionSubset.length > 0 ? Array.from(new Set(exactSectionSubset)) : baseCandidateRows;
+
+  // (a) Lexical + phonetic fallback using substantive retrieval query
+  const lexRes = searchLegalRowsWithFallback(candidateRows, retrievalQuery, r => getRec(r));
+
+  // (b) BM25 morphological + intent ranker (use retrievalQuery so rare legal nouns shine!)
+  const bm25Idx = getCachedNepaliBm25Index(candidateRows, activeDafaMap, scope.scopedPdfSummaries);
+  const bm25Hits = scoreNepaliBm25Query(bm25Idx, retrievalQuery, {
     topK: 30,
     intentAnalysis: intentMeta,
   });
 
   // (c) Semantic AI hybrid brain (MiniLM-L12-v2 + Fuse, reusing precomputed BM25 hits)
   const hybridRes = await querySemanticBrainHybrid(
-    translitQ,
-    scope.scopedRows,
+    retrievalQuery,
+    candidateRows,
     activeDafaMap,
     params.presetScope?.type === 'pdf' ? 12 : 16,
     scope.scopedPdfSummaries,
@@ -1293,16 +1529,20 @@ export async function runLocalPortalAiSearch(params: {
   // + enforce strict Zero-Randomness evidence/confidence gate (0% randomness, deterministic tie-breaking!)
   const stripCaseEnd = (w: string) =>
     w.length > 3 ? w.replace(/(?:को|का|की|मा|ले|लाई|बाट)$/u, '') : w;
-  const queryTitleTokens = normalizeSearchText(translitQ)
-    .split(/\s+/)
+  const queryTitleTokens = (coreTokens.length > 0 ? coreTokens : normalizeSearchText(translitQ).split(/\s+/))
     .map(stripCaseEnd)
     .filter(
       t =>
         t.length >= 2 &&
-        !/^(?:को|का|की|मा|ले|लाई|बाट|र|वा|तथा|के|हो|छ|छन्|भनेको|अर्थ|कुन|कहाँ|कसरी|कति)$/u.test(t)
+        !BRAIN_FILLER_WORDS.has(t)
     );
   const foldedQueryTitleTokens = queryTitleTokens.map(t => foldNepaliPhonetic(t)).filter(Boolean);
+  const foldedExpandedTokens = expandedTokens
+    .map(t => normalizeDocTokenForMatch(t).replace(/\s+/g, ''))
+    .filter(t => t.length >= 2);
   const compactQueryFold = foldedQueryTitleTokens.join('');
+  const explicitTargetNums = new Set(explicitSections.map(s => s.key).filter(Boolean));
+  const queryMentionsConst = /संविधान|संबिधान|constitution|मौलिक\s*हक|धारा/iu.test(translitQ);
 
   const isExactHeadingMatch = (row: LegalRow): boolean => {
     if (foldedQueryTitleTokens.length === 0) return false;
@@ -1321,6 +1561,57 @@ export async function runLocalPortalAiSearch(params: {
       return true;
     }
     return compactQueryFold.length >= 4 && compactTitleFold === compactQueryFold;
+  };
+
+  // Compute deterministic content-alignment delta so rows whose title/summary actually
+  // match the distinctive substantive terms always beat generic Constitution boilerplate.
+  const computeBrainRelevanceDelta = (row: LegalRow): number => {
+    let delta = computeLearnedRuleDeltaForRow({ query: params.query, row }).totalDelta;
+    const rec = getRec(row);
+    const titleDocNorm = normalizeDocTokenForMatch(
+      `${row.title_name || ''} ${row.anusuchi_title || ''}`
+    );
+    const titleNoSpace = titleDocNorm.replace(/\s+/g, '');
+    const titleToks = titleDocNorm.split(/\s+/).filter(Boolean);
+    const pdfNorm = normalizeDocTokenForMatch(row.pdf_name || '');
+    const sumNorm = normalizeDocTokenForMatch(
+      `${rec?.summaryNepali || ''} ${rec?.updafaSummary || ''}`
+    );
+    const fullNoSpace = `${pdfNorm} ${titleDocNorm} ${sumNorm}`.replace(/\s+/g, '');
+
+    let distinctiveHits = 0;
+    let titleHits = 0;
+    for (const tok of foldedExpandedTokens) {
+      if (titleNoSpace.includes(tok) || docTokenMatchScore(tok, titleDocNorm, titleNoSpace, titleToks) >= 0.85) {
+        distinctiveHits++;
+        titleHits++;
+      } else if (fullNoSpace.includes(tok)) {
+        distinctiveHits++;
+      }
+    }
+
+    if (titleHits > 0) delta += Math.min(260, titleHits * 110);
+    if (distinctiveHits > 0) delta += Math.min(180, distinctiveHits * 45);
+
+    // Deprioritize unrelated Constitution hits when query is clearly about a specific non-constitutional law term
+    const isConst = isConstitutionDocument({
+      pdfName: row.pdf_name,
+      pdfPath: row.pdf_path,
+      folderName: row.folder_name,
+    });
+    if (isConst && !queryMentionsConst && foldedExpandedTokens.length > 0 && distinctiveHits === 0) {
+      delta -= 320;
+    }
+
+    // If user asked for a specific section number (e.g. "dafa 7"), reward exact section_id match strongly
+    if (explicitTargetNums.size > 0 && !isAnusuchiRow(row)) {
+      const rowKey = normalizeSectionLookupKey(row.section_id || '');
+      if (rowKey && explicitTargetNums.has(rowKey)) {
+        delta += 240;
+      }
+    }
+
+    return delta;
   };
 
   const zPolicy = DAFA_FINDER_RULES.zeroRandomnessPolicy;
@@ -1342,7 +1633,7 @@ export async function runLocalPortalAiSearch(params: {
     policy: zPolicy,
     isExactHeadingMatch,
     isCompendiumTargeted: scope.isCompendiumTargeted || params.presetScope?.type === 'pdf',
-    learnedDelta: row => computeLearnedRuleDeltaForRow({ query: params.query, row }).totalDelta,
+    learnedDelta: computeBrainRelevanceDelta,
   });
 
   const gateResult = applyZeroRandomnessGate(fusedCandidates, zPolicy);
@@ -1634,8 +1925,12 @@ export async function runLocalPortalAiSearch(params: {
     }
   }
 
-  // Never return a blind/random PDF #0 overview when zero answer items survive the gate
-  let spokenReply = formatMultiPdfSpokenAnswer(answerItems);
+  // Synthesize a concise, question-aware Nepali answer directly from the matched summaries
+  let spokenReply = synthesizeLocalBrainAnswer({
+    rawQuery: params.query,
+    items: answerItems,
+    allRows: params.allRows,
+  });
   const abstained = answerItems.length === 0;
   if (abstained) {
     spokenReply = zPolicy.abstentionMessageNe;

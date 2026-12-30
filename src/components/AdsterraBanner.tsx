@@ -161,7 +161,11 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
           scrolling="no"
           loading={slot === 'header' ? 'eager' : 'lazy'}
           referrerPolicy="no-referrer-when-downgrade"
-          sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation"
+          sandbox={
+            externalBannerSrc
+              ? 'allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation'
+              : 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-top-navigation-by-user-activation'
+          }
           className={`${config.sizeClass} border-0 overflow-hidden block shrink-0 bg-transparent`}
         />
       </div>

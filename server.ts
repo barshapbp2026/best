@@ -48,8 +48,6 @@ const getPdfSubmissionMod = cachedImport(() => import('./src/services/pdfSubmiss
 const getOfficialSourcesMod = cachedImport(() => import('./src/services/officialSourcesMonitor.js'));
 const getAdminsApiMod = cachedImport(() => import('./api/admins.js'));
 const getSummariesApiMod = cachedImport(() => import('./api/summaries.js'));
-const getGetSummariesApiMod = cachedImport(() => import('./api/get-summaries.js'));
-const getSaveSummaryApiMod = cachedImport(() => import('./api/save-summary.js'));
 const getDailyBackupApiMod = cachedImport(() => import('./api/daily-backup.js'));
 const getUserGeminiKeyApiMod = cachedImport(() => import('./api/user-gemini-key.js'));
 const getUpdafaInventoryApiMod = cachedImport(() => import('./api/updafa-inventory.js'));
@@ -390,11 +388,13 @@ app.all('/api/summaries', express.json({ limit: '15mb' }), async (req, res) => {
   return handler(req, res);
 });
 app.all('/api/get-summaries', express.json({ limit: '2mb' }), async (req, res) => {
-  const { default: handler } = await getGetSummariesApiMod();
+  (req.query as Record<string, any>).__sub = 'get';
+  const { default: handler } = await getSummariesApiMod();
   return handler(req, res);
 });
 app.all('/api/save-summary', express.json({ limit: '15mb' }), async (req, res) => {
-  const { default: handler } = await getSaveSummaryApiMod();
+  (req.query as Record<string, any>).__sub = 'save';
+  const { default: handler } = await getSummariesApiMod();
   return handler(req, res);
 });
 app.all('/api/daily-backup', express.json({ limit: '2mb' }), async (req, res) => {

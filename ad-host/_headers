@@ -2,3 +2,5 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer-when-downgrade
   Cache-Control: public, max-age=300
+  Content-Security-Policy: frame-ancestors 'self' https://merodafa.pages.dev https://*.merodafa.pages.dev https://mydafa.pages.app https://*.mydafa.pages.app https://merodafa.vercel.app https://*.vercel.app http://localhost:*
+

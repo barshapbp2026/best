@@ -7,3 +7,4 @@ coverage/
 .env*
 !.env.example
 submissions_pending/
+public/assets/aistudio/

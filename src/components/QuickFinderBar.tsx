@@ -87,6 +87,7 @@ import {
 import { findExactSectionRowsInDocs } from '../utils/dafaFinderRules';
 import { hydrateSharedLearningRules } from '../services/searchQaSyncService';
 import { SearchFeedbackControls } from './SearchFeedbackControls';
+import { ScopedSearchMicButton } from './ScopedSearchMicButton';
 
 interface QuickFinderBarProps {
   isAdminOrOwner?: boolean;
@@ -917,27 +918,50 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                 ? "शब्दार्थ खोज्न नेपाली वा Phonetic English (जस्तै: malpot, adhikar, नापी) टाइप गरी खोज्नुहोस् थिच्नुहोस्..."
                 : "कुनै पनि विवरण खोज्नुहोस् (टाइप गरी Enter वा खोज्नुहोस् थिच्नुहोस्)..."
             }
-            className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
+            className="w-full pl-9 pr-16 py-2 text-xs sm:text-sm rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20"
           />
-          {(hasQuery || hasSubmittedQuery) && (
-            <button
-              type="button"
-              onClick={() => {
-                stopLocalNepaliSpeech();
-                setIsSpeakingLocalAi(false);
-                setQuery('');
-                setSubmittedQuery('');
-                setAiResult(null);
-                setLocalAiResult(null);
-                setAiError('');
-                setLastAiQueryKey('');
+          <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            {(hasQuery || hasSubmittedQuery) && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopLocalNepaliSpeech();
+                  setIsSpeakingLocalAi(false);
+                  setQuery('');
+                  setSubmittedQuery('');
+                  setAiResult(null);
+                  setLocalAiResult(null);
+                  setAiError('');
+                  setLastAiQueryKey('');
+                }}
+                className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+                title="खोजी खाली गर्नुहोस्"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <ScopedSearchMicButton
+              size="xs"
+              title="आवाजबाट खोज्नुहोस् (मुख्य पोर्टल)"
+              onInterim={text => {
+                setQuery(text);
               }}
-              className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
-              title="खोजी खाली गर्नुहोस्"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          )}
+              onFinal={transcript => {
+                const clean = transcript.trim();
+                if (!clean) return;
+                setQuery(clean);
+                setSubmittedQuery(clean);
+                setLimit(12);
+                setAiError('');
+                void onEnsureAllRowsLoaded?.();
+                void runLocalAiEngine(clean, kindFilter === 'sabdartha' ? 'all' : kindFilter);
+                if (kindFilter !== 'sabdartha' && (canUseGeminiAi || useGoogleSearch)) {
+                  void runAiSmartSearch(clean);
+                }
+              }}
+              onError={msg => setAiError(msg)}
+            />
+          </div>
         </div>
 
         <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0 flex-wrap">

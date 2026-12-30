@@ -6,6 +6,36 @@
       "maxDuration": 60
     }
   },
+  "rewrites": [
+    {
+      "source": "/api/repo-pdfs/:action*",
+      "destination": "/api/sync-parity?__route=repo-pdfs&__action=:action*"
+    },
+    {
+      "source": "/api/pdf-submissions/:action*",
+      "destination": "/api/sync-parity?__route=pdf-submissions&__action=:action*"
+    },
+    {
+      "source": "/api/official-sources/:action*",
+      "destination": "/api/sync-parity?__route=official-sources&__action=:action*"
+    },
+    {
+      "source": "/api/get-summaries",
+      "destination": "/api/summaries?__sub=get"
+    },
+    {
+      "source": "/api/save-summary",
+      "destination": "/api/summaries?__sub=save"
+    },
+    {
+      "source": "/api/updafa-inventory/scan",
+      "destination": "/api/updafa-inventory?__sub=scan"
+    },
+    {
+      "source": "/((?!api/|assets/|data/|pdfs/|pdfjs/).*)",
+      "destination": "/index.html"
+    }
+  ],
   "headers": [
     {
       "source": "/assets/(.*)",

@@ -560,7 +560,6 @@ export default function App() {
   const [currentPdfPage, setCurrentPdfPage] = useState('1');
   const [currentPdfHighlight, setCurrentPdfHighlight] = useState('');
   const [livePdfPage, setLivePdfPage] = useState<number>(1);
-  const [voiceSearchTrigger] = useState<{ text: string; seq: number } | null>(null);
   const [highlightedVoiceRow] = useState<{
     row: LegalRow;
     key: string;
@@ -2902,7 +2901,6 @@ export default function App() {
           onOpenCompare={handleOpenCompare}
           onSummarizePdf={handleOpenPdfSummary}
           onOpenReportTools={seed => handleOpenReportTools(seed)}
-          externalVoiceQuery={voiceSearchTrigger}
           onSelectFolderById={fId => {
             const found = FOLDERS_CONFIG.find(f => f.folderId === fId);
             if (found) switchTab(found.id);

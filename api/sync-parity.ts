@@ -23,6 +23,7 @@ import {
   readApprovedUploadsManifest,
   readRepoLiveState,
   removeRepoPdf,
+  resolveStagedPdfBuffer,
   resolveStagedPdfPath,
   resolveStagedScreenshotBuffer,
   resolveStagedScreenshotPath,
@@ -483,10 +484,21 @@ async function handleSubRoute(
           res.status(403).json({ success: false, error: 'यो फाइल हेर्ने अनुमति छैन।' });
           return true;
         }
-        const filePath = resolveStagedPdfPath(stagingId);
+        const staged = await resolveStagedPdfBuffer(stagingId);
+        const pdfBuf =
+          staged.buffer ||
+          (staged.filePath
+            ? fs.readFileSync(staged.filePath)
+            : fs.readFileSync(resolveStagedPdfPath(stagingId)));
+        if (!pdfBuf || pdfBuf.length === 0) {
+          res.status(404).json({ success: false, error: 'प्रतीक्षारत PDF फाइल फेला परेन।' });
+          return true;
+        }
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.status(200).send(fs.readFileSync(filePath));
+        res.setHeader('Cache-Control', 'private, max-age=300');
+        res.setHeader('Content-Length', String(pdfBuf.byteLength));
+        res.status(200).send(pdfBuf);
       } catch (err: any) {
         res.status(404).json({
           success: false,

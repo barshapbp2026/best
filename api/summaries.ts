@@ -40,18 +40,55 @@ function resolveAuthStatusCode(msg: string): number {
 
 export default async function handler(req: any, res: any) {
   const method = String(req?.method || 'GET').toUpperCase();
+  const sub = String(req?.query?.__sub || '').trim().toLowerCase();
+
+  if (sub === 'get' && method !== 'GET') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
+  if (sub === 'save' && method === 'GET') {
+    return res.status(405).json({ success: false, error: 'Method Not Allowed' });
+  }
 
   try {
     if (method === 'GET') {
       const rawType = String(req?.query?.type || 'all').trim();
-      const type: 'all' | 'pdf' | 'dafa' | 'metadata' =
-        rawType === 'pdf' || rawType === 'dafa' || rawType === 'metadata' ? rawType : 'all';
+      const type: 'all' | 'core' | 'pdf' | 'dafa' | 'metadata' | 'delta-head' =
+        rawType === 'core' ||
+        rawType === 'pdf' ||
+        rawType === 'dafa' ||
+        rawType === 'metadata' ||
+        rawType === 'delta-head'
+          ? rawType
+          : 'all';
       const docId = req?.query?.docId ? String(req.query.docId) : undefined;
       const pdfPath = req?.query?.pdfPath ? String(req.query.pdfPath) : undefined;
-      const fresh = String(req?.query?.fresh || '') === '1';
+      const since = req?.query?.since ? String(req.query.since) : undefined;
+      const fresh = String(req?.query?.fresh || '') === '1' || type === 'delta-head';
+      const rawLimit = req?.query?.limit !== undefined ? Number(req.query.limit) : undefined;
+      const rawOffset = req?.query?.offset !== undefined ? Number(req.query.offset) : undefined;
+      const isGetSub = sub === 'get' || since !== undefined || rawLimit !== undefined || rawOffset !== undefined || type === 'core' || type === 'delta-head';
+      const isBroadDafaRequest = isGetSub && (type === 'all' || type === 'dafa') && !docId && !pdfPath;
+      const DEFAULT_BROAD_LIMIT = 500;
+      const limit =
+        rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0
+          ? Math.min(2000, Math.max(1, Math.floor(rawLimit)))
+          : isBroadDafaRequest
+          ? DEFAULT_BROAD_LIMIT
+          : undefined;
+      const offset =
+        rawOffset !== undefined && Number.isFinite(rawOffset) && rawOffset >= 0
+          ? Math.floor(rawOffset)
+          : isBroadDafaRequest
+          ? 0
+          : undefined;
 
       if (fresh) {
         res.setHeader('Cache-Control', 'no-store');
+      } else if (sub === 'get') {
+        res.setHeader(
+          'Cache-Control',
+          'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400'
+        );
       } else {
         res.setHeader(
           'Cache-Control',
@@ -59,10 +96,18 @@ export default async function handler(req: any, res: any) {
         );
       }
 
-      const data = await readAllSummariesFromTurso({ type, docId, pdfPath });
+      const data = await readAllSummariesFromTurso({
+        type,
+        docId,
+        pdfPath,
+        since,
+        offset,
+        limit,
+      });
       return res.status(200).json({
         success: true,
         ...data,
+        ...(isBroadDafaRequest && rawLimit === undefined ? { defaultLimitApplied: DEFAULT_BROAD_LIMIT } : {}),
       });
     }
 

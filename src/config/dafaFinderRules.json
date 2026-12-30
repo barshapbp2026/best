@@ -20,17 +20,17 @@
     "enabled": true,
     "rrfK": 60,
     "weights": {
-      "lexical": 1.3,
-      "bm25": 1.15,
+      "lexical": 1.25,
+      "bm25": 1.85,
       "semantic": 1.0,
       "exactHeadingBonus": 0.04,
       "nonCompendiumBonus": 0.004,
-      "authorityBonusMax": 0.006
+      "authorityBonusMax": 0.003
     },
     "minLexicalScore": 25,
-    "minBm25Score": 1.2,
-    "minSemanticOnlyScore": 0.48,
-    "minRelativeScoreRatio": 0.48,
+    "minBm25Score": 0.32,
+    "minSemanticOnlyScore": 0.62,
+    "minRelativeScoreRatio": 0.42,
     "minAbsoluteRrfScore": 0.014,
     "maxHybridHits": 6,
     "maxPerDocWhenMultiPdf": 1,
