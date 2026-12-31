@@ -323,6 +323,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   const [sabdakoshDisplayLimit, setSabdakoshDisplayLimit] = useState<number>(60);
   const [speakingSabdakoshId, setSpeakingSabdakoshId] = useState<string | null>(null);
   const [deletingSabdakoshId, setDeletingSabdakoshId] = useState<string | null>(null);
+  const sabdakoshFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -418,6 +419,49 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
       setSabdakoshJsonInput('');
     } catch (err: any) {
       setSabdakoshFeedback(`Firestore सेभ असफल: ${err?.message || 'अवैध ढाँचा'}`);
+    } finally {
+      setSabdakoshSaving(false);
+    }
+  };
+
+  const handleImportSabdakoshFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || sabdakoshSaving) return;
+    setSabdakoshSaving(true);
+    setSabdakoshFeedback(`“${file.name}” पढिँदैछ र Firestore मा सेभ गरिँदैछ...`);
+    try {
+      const text = await file.text();
+      const parsed = parseSabdakoshInput(text);
+      if (parsed.entries.length === 0) {
+        throw new Error(
+          'फाइलमा मान्य शब्दकोश प्रविष्टि भेटिएन। कृपया मान्य .json वा "शब्द: ... / अर्थ: ..." .txt फाइल छान्नुहोस्।'
+        );
+      }
+      const detectedFromFile = detectSabdakoshSourceKey(file.name);
+      const sourceKey =
+        detectedFromFile !== 'other'
+          ? detectedFromFile
+          : detectSabdakoshSourceKey(sabdakoshPdfPath);
+      const pdfName = sabdakoshPdfPath.split('/').pop() || file.name;
+      const res = await saveSabdakoshEntriesToFirestore(parsed.entries, {
+        sourcePdfPath: sabdakoshPdfPath,
+        sourcePdfName: pdfName,
+        sourceKey,
+      });
+      const merged = mergeSabdakoshDatasets(sabdakoshEntries, res.entries);
+      await cacheSabdakoshEntriesLocally(merged);
+      onReplaceSabdakoshEntries?.(merged);
+      setSabdakoshFirestoreStats(prev => ({
+        batches: prev.batches + res.batchIds.length,
+        entries: prev.entries + res.savedCount,
+        loaded: true,
+      }));
+      setSabdakoshFeedback(
+        `✅ “${file.name}” बाट ${toDevaDigits(res.savedCount)} शब्द (${sourceKey === 'brihat' ? 'नेपाली बृहत् शब्दकोश' : 'भूमि शब्दकोश'}) Firestore मा सेभ भयो! अब “JSON डाउनलोड” वा “GitHub सिंक” गर्नुहोस्। कुल: ${toDevaDigits(merged.length)} शब्द।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`फाइल आयात असफल: ${err?.message || 'त्रुटि'}`);
     } finally {
       setSabdakoshSaving(false);
     }
@@ -2095,7 +2139,24 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
                   </span>
                   <span>बाह्य AI बाट आएको सादा Text वा JSON यहाँ पेस्ट गरी सेभ गर्नुहोस्:</span>
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    ref={sabdakoshFileInputRef}
+                    type="file"
+                    accept=".json,.txt,application/json,text/plain"
+                    onChange={e => void handleImportSabdakoshFile(e)}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={sabdakoshSaving}
+                    onClick={() => sabdakoshFileInputRef.current?.click()}
+                    className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded border border-emerald-400 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-900 cursor-pointer"
+                    title="ठूलो भूमि वा बृहत् शब्दकोश JSON/TXT फाइल सिधै अपलोड गरी Firestore मा सेभ गर्नुहोस्"
+                  >
+                    <FilePlus2 className="w-3 h-3" />
+                    <span>JSON/TXT फाइल अपलोड</span>
+                  </button>
                   {parsedSabdakoshPreview.entries.length > 0 && (
                     <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">
                       {toDevaDigits(parsedSabdakoshPreview.entries.length)} शब्द पहिचान ({parsedSabdakoshPreview.format.toUpperCase()})
