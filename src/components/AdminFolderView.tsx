@@ -60,10 +60,21 @@ import {
   saveSabdakoshEntriesViaServer,
   deleteSabdakoshEntryViaServer,
   syncSabdakoshGitHubViaServer,
+  commitSabdakoshJsonViaServer,
+  cacheSabdakoshEntriesLocally,
   extractSabdakoshPdfPagesViaServer,
   type AdminDirectoryEntry,
   type TursoPdfMetadataRecord,
 } from '../services/tursoSummaryStore';
+import {
+  buildSabdakoshJsonDataset,
+  deleteSabdakoshEntryFromFirestore,
+  detectSabdakoshSourceKey,
+  downloadSabdakoshJsonFile,
+  loadAllSabdakoshBatchesFromFirestore,
+  mergeSabdakoshDatasets,
+  saveSabdakoshEntriesToFirestore,
+} from '../services/firestoreSabdakoshStore';
 import {
   searchSabdakosh,
   speakSabdakoshEntry,
@@ -159,6 +170,7 @@ interface AdminFolderViewProps {
   onCancelBatchOperation?: () => void;
   sabdakoshEntries?: SabdakoshEntry[];
   onRefreshSabdakosh?: (force?: boolean) => Promise<any>;
+  onReplaceSabdakoshEntries?: (entries: SabdakoshEntry[]) => void;
   allRows?: LegalRow[];
   cachedDafaMap?: Map<string, StoredDafaSummaryRecord>;
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
@@ -223,6 +235,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   onCancelBatchOperation,
   sabdakoshEntries = [],
   onRefreshSabdakosh,
+  onReplaceSabdakoshEntries,
   allRows = [],
   cachedDafaMap,
   cachedPdfSummaries = [],
@@ -299,6 +312,12 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   const [sabdakoshJsonInput, setSabdakoshJsonInput] = useState<string>('');
   const [sabdakoshSaving, setSabdakoshSaving] = useState<boolean>(false);
   const [sabdakoshSyncingGithub, setSabdakoshSyncingGithub] = useState<boolean>(false);
+  const [sabdakoshLoadingFirestore, setSabdakoshLoadingFirestore] = useState<boolean>(false);
+  const [sabdakoshFirestoreStats, setSabdakoshFirestoreStats] = useState<{
+    batches: number;
+    entries: number;
+    loaded: boolean;
+  }>({ batches: 0, entries: 0, loaded: false });
   const [sabdakoshFeedback, setSabdakoshFeedback] = useState<string>('');
   const [sabdakoshSearchFilter, setSabdakoshSearchFilter] = useState<string>('');
   const [sabdakoshDisplayLimit, setSabdakoshDisplayLimit] = useState<number>(60);
@@ -361,6 +380,100 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
     }
   };
 
+  const handleSaveSabdakoshToFirestore = async () => {
+    if (sabdakoshSaving) return;
+    const raw = sabdakoshJsonInput.trim();
+    if (!raw) {
+      setSabdakoshFeedback('कृपया बाह्य AI बाट आएको सादा Text वा JSON पेस्ट गर्नुहोस्।');
+      return;
+    }
+    setSabdakoshSaving(true);
+    setSabdakoshFeedback('Firestore मा शब्दहरू सेभ हुँदैछ (Turso बिना)...');
+    try {
+      const parsed = parseSabdakoshInput(raw);
+      const list = parsed.entries;
+      if (list.length === 0) {
+        throw new Error(
+          'मान्य शब्दकोश ढाँचा फेला परेन। कृपया "शब्द: ... / अर्थ: ..." Text ढाँचा वा JSON पेस्ट गर्नुहोस्।'
+        );
+      }
+      const sourceKey = detectSabdakoshSourceKey(sabdakoshPdfPath);
+      const pdfName = sabdakoshPdfPath.split('/').pop() || '';
+      const res = await saveSabdakoshEntriesToFirestore(list, {
+        sourcePdfPath: sabdakoshPdfPath,
+        sourcePdfName: pdfName,
+        sourceKey,
+      });
+      const merged = mergeSabdakoshDatasets(sabdakoshEntries, res.entries);
+      await cacheSabdakoshEntriesLocally(merged);
+      onReplaceSabdakoshEntries?.(merged);
+      setSabdakoshFirestoreStats(prev => ({
+        batches: prev.batches + res.batchIds.length,
+        entries: prev.entries + res.savedCount,
+        loaded: true,
+      }));
+      setSabdakoshFeedback(
+        `✅ Firestore मा ${toDevaDigits(res.savedCount)} शब्द (${sourceKey === 'brihat' ? 'नेपाली बृहत् शब्दकोश' : 'भूमि शब्दकोश'}) ${toDevaDigits(res.batchIds.length)} batch मा सेभ भयो! अब “JSON डाउनलोड” वा “GitHub सिंक” गरेर data/sabdakosh.json मा राख्नुहोस्। कुल: ${toDevaDigits(merged.length)} शब्द।`
+      );
+      setSabdakoshJsonInput('');
+    } catch (err: any) {
+      setSabdakoshFeedback(`Firestore सेभ असफल: ${err?.message || 'अवैध ढाँचा'}`);
+    } finally {
+      setSabdakoshSaving(false);
+    }
+  };
+
+  const handleLoadSabdakoshFromFirestore = async () => {
+    if (sabdakoshLoadingFirestore) return;
+    setSabdakoshLoadingFirestore(true);
+    setSabdakoshFeedback('Firestore बाट सेभ गरिएका शब्दकोश batch लोड हुँदैछ...');
+    try {
+      const fsData = await loadAllSabdakoshBatchesFromFirestore();
+      setSabdakoshFirestoreStats({
+        batches: fsData.batches.length,
+        entries: fsData.totalEntries,
+        loaded: true,
+      });
+      const merged = mergeSabdakoshDatasets(sabdakoshEntries, fsData.entries);
+      await cacheSabdakoshEntriesLocally(merged);
+      onReplaceSabdakoshEntries?.(merged);
+      setSabdakoshFeedback(
+        `✅ Firestore बाट ${toDevaDigits(fsData.batches.length)} batch (${toDevaDigits(fsData.totalEntries)} शब्द) लोड र मर्ज गरियो। कुल उपलब्ध: ${toDevaDigits(merged.length)} शब्द।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`Firestore लोड असफल: ${err?.message || 'त्रुटि'}`);
+    } finally {
+      setSabdakoshLoadingFirestore(false);
+    }
+  };
+
+  const handleDownloadSabdakoshJson = async () => {
+    try {
+      setSabdakoshFeedback('मर्ज गरिएको data/sabdakosh.json तयार गरिँदैछ...');
+      let merged = sabdakoshEntries;
+      try {
+        const fsData = await loadAllSabdakoshBatchesFromFirestore();
+        setSabdakoshFirestoreStats({
+          batches: fsData.batches.length,
+          entries: fsData.totalEntries,
+          loaded: true,
+        });
+        merged = mergeSabdakoshDatasets(sabdakoshEntries, fsData.entries);
+        await cacheSabdakoshEntriesLocally(merged);
+        onReplaceSabdakoshEntries?.(merged);
+      } catch {
+        // Offline or unauthenticated fallback: export currently loaded entries
+      }
+      const dataset = buildSabdakoshJsonDataset(merged);
+      downloadSabdakoshJsonFile(dataset, 'sabdakosh.json');
+      setSabdakoshFeedback(
+        `✅ sabdakosh.json डाउनलोड भयो (${toDevaDigits(dataset.totalEntries)} शब्द)। यो फाइललाई GitHub को data/sabdakosh.json मा अपलोड/commit गरेपछि प्रयोगकर्ताले Turso/Firestore बिना सिधै GitHub बाट पढ्नेछन्।`
+      );
+    } catch (err: any) {
+      setSabdakoshFeedback(`JSON डाउनलोड असफल: ${err?.message || 'त्रुटि'}`);
+    }
+  };
+
   const handleSaveSabdakoshJson = async () => {
     if (sabdakoshSaving) return;
     const raw = sabdakoshJsonInput.trim();
@@ -387,7 +500,7 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
       setSabdakoshJsonInput('');
       await onRefreshSabdakosh?.(true);
     } catch (err: any) {
-      setSabdakoshFeedback(`सेभ गर्न असफल: ${err?.message || 'अवैध ढाँचा'}`);
+      setSabdakoshFeedback(`Turso सेभ असफल: ${err?.message || 'अवैध ढाँचा'} — “Firestore मा सेभ गर्नुहोस्” प्रयोग गर्नुहोस्।`);
     } finally {
       setSabdakoshSaving(false);
     }
@@ -396,14 +509,46 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
   const handleSyncSabdakoshGitHub = async () => {
     if (sabdakoshSyncingGithub) return;
     setSabdakoshSyncingGithub(true);
-    setSabdakoshFeedback('GitHub सँग शब्दकोश सिंक गरिँदैछ...');
+    setSabdakoshFeedback('Firestore र static JSON मर्ज गरी GitHub मा commit गरिँदैछ (Turso बिना)...');
     try {
+      let merged = sabdakoshEntries;
+      try {
+        const fsData = await loadAllSabdakoshBatchesFromFirestore();
+        setSabdakoshFirestoreStats({
+          batches: fsData.batches.length,
+          entries: fsData.totalEntries,
+          loaded: true,
+        });
+        merged = mergeSabdakoshDatasets(sabdakoshEntries, fsData.entries);
+        await cacheSabdakoshEntriesLocally(merged);
+        onReplaceSabdakoshEntries?.(merged);
+      } catch {
+        // Proceed with currently loaded entries if Firestore fetch failed
+      }
+
+      if (merged.length > 0) {
+        const committed = await commitSabdakoshJsonViaServer({
+          entries: merged,
+          commitMessage: `Update data/sabdakosh.json from Firestore staging (${merged.length} entries)`,
+        });
+        if (committed.synced) {
+          setSabdakoshFeedback(
+            `GitHub सिंक सफल ✅ ${toDevaDigits(committed.totalEntries)} शब्दहरू data/sabdakosh.json मा commit भयो (Turso बिना)।`
+          );
+        } else {
+          setSabdakoshFeedback(
+            `स्थानीय data/sabdakosh.json अपडेट भयो (${toDevaDigits(committed.totalEntries)} शब्द)। GitHub मा स्वतः commit हुन सकेन (${committed.error || 'GITHUB_TOKEN सेट छैन'}) — “JSON डाउनलोड” थिचेर GitHub मा अपलोड गर्नुहोस्।`
+          );
+        }
+        return;
+      }
+
       const res = await syncSabdakoshGitHubViaServer();
       setSabdakoshFeedback(
         `GitHub सिंक सफल ✅ ${toDevaDigits(res.totalEntries)} शब्दहरू data/sabdakosh.json मा commit भयो।`
       );
     } catch (err: any) {
-      setSabdakoshFeedback(`GitHub सिंक त्रुटि: ${err?.message || 'असफल भयो'}`);
+      setSabdakoshFeedback(`GitHub सिंक त्रुटि: ${err?.message || 'असफल भयो'} — “JSON डाउनलोड” थिचेर GitHub मा अपलोड गर्नुहोस्।`);
     } finally {
       setSabdakoshSyncingGithub(false);
     }
@@ -416,9 +561,31 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
     setDeletingSabdakoshId(id);
     setConfirmDeleteSabdakoshId(null);
     try {
-      await deleteSabdakoshEntryViaServer(id);
-      setSabdakoshFeedback(`“${word}” शब्द Turso र GitHub बाट हटाइयो।`);
-      await onRefreshSabdakosh?.(true);
+      let removedFromFs = 0;
+      try {
+        const fsRes = await deleteSabdakoshEntryFromFirestore(id);
+        removedFromFs = fsRes.removedCount;
+      } catch {
+        // ignore if only present in static/Turso
+      }
+      const nextEntries = sabdakoshEntries.filter(e => e.id !== id);
+      await cacheSabdakoshEntriesLocally(nextEntries);
+      onReplaceSabdakoshEntries?.(nextEntries);
+      if (removedFromFs > 0) {
+        setSabdakoshFeedback(
+          `“${word}” शब्द Firestore र स्थानीय सूचीबाट हटाइयो। GitHub अद्यावधिक गर्न “JSON डाउनलोड” वा “GitHub सिंक” गर्नुहोस्।`
+        );
+      } else {
+        try {
+          await deleteSabdakoshEntryViaServer(id);
+          setSabdakoshFeedback(`“${word}” शब्द हटाइयो।`);
+          await onRefreshSabdakosh?.(true);
+        } catch {
+          setSabdakoshFeedback(
+            `“${word}” शब्द स्थानीय सूचीबाट हटाइयो। स्थायी रूपमा हटाउन “JSON डाउनलोड” वा “GitHub सिंक” गरी GitHub अद्यावधिक गर्नुहोस्।`
+          );
+        }
+      }
     } catch (err: any) {
       setSabdakoshFeedback(`हटाउन असफल: ${err?.message || 'त्रुटि'}`);
     } finally {
@@ -1751,22 +1918,44 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
               <div className="space-y-0.5">
                 <h4 className="font-bold text-slate-900 text-sm flex items-center gap-2">
                   <Book className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span>शब्दकोश व्यवस्थापन (Turso LibSQL & बाह्य AI प्रम्प्ट)</span>
+                  <span>शब्दकोश व्यवस्थापन (बाह्य AI → Firestore → GitHub Static JSON)</span>
                 </h4>
                 <p className="text-[11px] text-slate-600">
-                  भूमि शब्दकोश PDF बाट पृष्ठहरू छानी बाह्य AI (Gemini / ChatGPT) का लागि प्रम्प्ट निकाल्नुहोस् र बाह्य AI ले दिएको JSON लाई Turso तथा GitHub (<span className="font-mono text-slate-800">data/sabdakosh.json</span>) मा एक क्लिकमा सुरक्षित गर्नुहोस्।
+                  Turso डाउन हुँदा पनि बाह्य AI (Gemini / ChatGPT) बाट निकालेका शब्दहरू पहिले <strong>Firestore</strong> मा सेभ गर्नुहोस्, अनि एकैचोटि <strong>JSON डाउनलोड</strong> वा <strong>GitHub सिंक</strong> गरी <span className="font-mono text-slate-800">data/sabdakosh.json</span> मा राख्नुहोस्। सामान्य प्रयोगकर्ताले घरी–घरी Turso/Firestore नतानी सिधै GitHub static JSON पढ्नेछन्।
                 </p>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <span className="text-xs px-2.5 py-1 rounded-full bg-amber-100 border border-amber-300 text-amber-900 font-bold">
-                  {toDevaDigits(sabdakoshEntries.length)} शब्दहरू सुरक्षित
+                  {toDevaDigits(sabdakoshEntries.length)} शब्द
+                  {sabdakoshFirestoreStats.loaded
+                    ? ` · FS: ${toDevaDigits(sabdakoshFirestoreStats.entries)}`
+                    : ''}
                 </span>
+                <button
+                  type="button"
+                  disabled={sabdakoshLoadingFirestore}
+                  onClick={() => void handleLoadSabdakoshFromFirestore()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-300 disabled:opacity-60 text-indigo-900 font-bold text-xs cursor-pointer"
+                  title="Firestore मा सेभ गरिएका शब्दकोश batch लोड गरी मर्ज गर्नुहोस्"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${sabdakoshLoadingFirestore ? 'animate-spin' : ''}`} />
+                  <span>{sabdakoshLoadingFirestore ? 'लोड हुँदै...' : 'Firestore लोड'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadSabdakoshJson()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs cursor-pointer"
+                  title="मर्ज गरिएको data/sabdakosh.json डाउनलोड गरी GitHub मा अपलोड गर्नुहोस्"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>JSON डाउनलोड</span>
+                </button>
                 <button
                   type="button"
                   disabled={sabdakoshSyncingGithub}
                   onClick={() => void handleSyncSabdakoshGitHub()}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-xs cursor-pointer"
-                  title="सबै शब्दहरू GitHub data/sabdakosh.json मा commit गर्नुहोस्"
+                  title="मर्ज गरिएका सबै शब्दहरू GitHub data/sabdakosh.json मा सिधै commit गर्नुहोस् (Turso बिना)"
                 >
                   <GitBranch className={`w-3.5 h-3.5 ${sabdakoshSyncingGithub ? 'animate-spin' : ''}`} />
                   <span>{sabdakoshSyncingGithub ? 'सिंक हुँदैछ...' : 'GitHub सिंक'}</span>
@@ -1946,18 +2135,35 @@ export const AdminFolderView: React.FC<AdminFolderViewProps> = ({
               />
 
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] text-slate-500">
-                  (सेभ गर्दा Turso Database, Local Cache र GitHub <span className="font-mono">data/sabdakosh.json</span> ३ वटैमा स्वतः सिंक हुनेछ)
+                <span className="text-[11px] text-slate-600">
+                  स्रोत पहिचान:{' '}
+                  <strong className="text-slate-900">
+                    {detectSabdakoshSourceKey(sabdakoshPdfPath) === 'brihat'
+                      ? 'नेपाली बृहत् शब्दकोश (bhs_)'
+                      : detectSabdakoshSourceKey(sabdakoshPdfPath) === 'bhumi'
+                      ? 'भूमि शब्दकोश'
+                      : 'अन्य शब्दकोश'}
+                  </strong>{' '}
+                  · सेभ गरेपछि माथिको <strong>JSON डाउनलोड</strong> वा <strong>GitHub सिंक</strong> बाट <span className="font-mono">data/sabdakosh.json</span> बनाउनुहोस्।
                 </span>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!sabdakoshJsonInput.trim() || sabdakoshSaving}
+                    onClick={() => void handleSaveSabdakoshToFirestore()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs cursor-pointer shadow-2xs transition-colors"
+                  >
+                    <Database className={`w-3.5 h-3.5 ${sabdakoshSaving ? 'animate-spin' : ''}`} />
+                    <span>{sabdakoshSaving ? 'Firestore मा सेभ हुँदैछ...' : 'Firestore मा सेभ गर्नुहोस्'}</span>
+                  </button>
                   <button
                     type="button"
                     disabled={!sabdakoshJsonInput.trim() || sabdakoshSaving}
                     onClick={() => void handleSaveSabdakoshJson()}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-50 text-white font-bold text-xs cursor-pointer shadow-2xs transition-colors"
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 disabled:opacity-50 text-slate-700 font-semibold text-xs cursor-pointer transition-colors"
+                    title="Turso चालु भएको बेला मात्र प्रयोग गर्नुहोस्"
                   >
-                    <Database className={`w-3.5 h-3.5 ${sabdakoshSaving ? 'animate-spin' : ''}`} />
-                    <span>{sabdakoshSaving ? 'Turso मा सेभ हुँदैछ...' : 'Turso मा सेभ & GitHub सिंक गर्नुहोस्'}</span>
+                    <span>Turso (वैकल्पिक)</span>
                   </button>
                 </div>
               </div>

@@ -163,6 +163,7 @@ export interface LocalPortalAiSearchResult {
   exactLocked?: boolean;
   answerEngine?: 'rule-exact' | 'rule-cross-law' | 'ai-hybrid';
   abstained?: boolean;
+  totalMatchedProvisionsCount?: number;
 }
 
 const TITLE_STOPWORDS = new Set([
@@ -936,8 +937,9 @@ function synthesizeLocalBrainAnswer(params: {
   rawQuery: string;
   items: LocalPortalAiAnswerItem[];
   allRows: LegalRow[];
+  totalMatchedCount?: number;
 }): string {
-  const { rawQuery, items, allRows } = params;
+  const { rawQuery, items, allRows, totalMatchedCount } = params;
   if (!items || items.length === 0) return '';
   const q = String(rawQuery || '').trim();
 
@@ -975,14 +977,31 @@ function synthesizeLocalBrainAnswer(params: {
     pdfPath: lead.pdfPath,
     folderName: lead.folderName,
   });
-  const baseSpoken = formatMultiPdfSpokenAnswer(items);
+  const effectiveCount = Math.max(items.length, totalMatchedCount || 0);
+  const countDeva = convertAsciiDigitsToDevanagari(String(effectiveCount));
+  const unitLabel = items.every(i => i.sectionCitation.startsWith('अनुसूची'))
+    ? 'अनुसूचीमा'
+    : items.every(i => isConstitutionDocument({ pdfName: i.pdfName, pdfPath: i.pdfPath, folderName: i.folderName }))
+    ? 'धारामा'
+    : items.every(i => i.sectionCitation.startsWith('नियम'))
+    ? 'नियममा'
+    : 'दफा/नियममा';
+
   if (/कहाँ|कहा|kaha/i.test(q) && lead.conciseSummary) {
     const locSent = lead.conciseSummary
       .split(/(?<=[।?!])\s+/)
-      .find(s => /(?:कार्यालय|अदालत|समिति|आयोग|निकाय|तह|अधिकारी|समक्ष|ठाउँ)/u.test(s));
+      .find(s =>
+        /(?:सचिवालय|मुख्यालय|कार्यालय|हाजिर|अदालत|समिति|निकाय|तह|अधिकारी|समक्ष|ठाउँ|ठेगाना|काठमाडौ|प्रदेश|जिल्ला)/u.test(
+          s
+        )
+      );
     if (locSent) {
+      const countPrefix =
+        effectiveCount > 1
+          ? `यो विषयमा जम्मा ${countDeva} वटा मुख्य ${unitLabel} व्यवस्था भेटियो। मुख्य उत्तर — `
+          : '';
       return cleanSpokenNepali(
-        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${locSent} ${items.length > 1 ? 'अन्य सम्बन्धित विवरण तल दिइएको छ।' : ''}`,
+        `${countPrefix}${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${locSent}`,
         { isConstitution: isConstLead }
       );
     }
@@ -992,8 +1011,12 @@ function synthesizeLocalBrainAnswer(params: {
       .split(/(?<=[।?!])\s+/)
       .find(s => /(?:अधिकारी|सरकार|समिति|आयोग|प्रमुख|कार्यालय|अदालत|मन्त्रालय|व्यक्ति)ले/u.test(s));
     if (actorSent) {
+      const countPrefix =
+        effectiveCount > 1
+          ? `यो विषयमा जम्मा ${countDeva} वटा मुख्य ${unitLabel} व्यवस्था भेटियो। मुख्य उत्तर — `
+          : '';
       return cleanSpokenNepali(
-        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${actorSent}`,
+        `${countPrefix}${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${actorSent}`,
         { isConstitution: isConstLead }
       );
     }
@@ -1003,13 +1026,30 @@ function synthesizeLocalBrainAnswer(params: {
       .split(/(?<=[।?!])\s+/)
       .find(s => /(?:भन्नाले|सम्झनु\s*पर्दछ|सम्झनुपर्छ|जनाउँछ|बुझ्नुपर्छ|हो।)/u.test(s));
     if (defSent) {
+      const countPrefix =
+        effectiveCount > 1
+          ? `यो विषयमा जम्मा ${countDeva} वटा मुख्य ${unitLabel} व्यवस्था भेटियो। मुख्य उत्तर — `
+          : '';
       return cleanSpokenNepali(
-        `${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${defSent}`,
+        `${countPrefix}${lead.cleanPdfTitle} को ${lead.sectionCitation} अनुसार: ${defSent}`,
         { isConstitution: isConstLead }
       );
     }
   }
-  return baseSpoken;
+
+  if (effectiveCount > 1) {
+    const citeSummary = items
+      .slice(0, 3)
+      .map(it => `${it.cleanPdfTitle} (${it.sectionCitation})`)
+      .join(', ');
+    const leadSnippet = String(lead.conciseSummary || '').replace(/[।.\s]+$/, '').trim();
+    const shortLead = leadSnippet.length > 220 ? `${leadSnippet.slice(0, 217)}...` : leadSnippet;
+    return cleanSpokenNepali(
+      `यो विषयमा जम्मा ${countDeva} वटा मुख्य ${unitLabel} व्यवस्था छ — ${citeSummary}। मुख्य सारांश (${lead.sectionCitation}): ${shortLead}।`,
+      { isConstitution: isConstLead }
+    );
+  }
+  return formatMultiPdfSpokenAnswer(items);
 }
 
 /**
@@ -1564,7 +1604,29 @@ export async function runLocalPortalAiSearch(params: {
   };
 
   // Compute deterministic content-alignment delta so rows whose title/summary actually
-  // match the distinctive substantive terms always beat generic Constitution boilerplate.
+  // match the distinctive substantive terms (and rare multi-word pairs) always beat generic hits.
+  const tokenDocFreq = new Map<string, number>();
+  if (foldedExpandedTokens.length >= 2) {
+    for (const tok of foldedExpandedTokens) {
+      let df = 0;
+      for (const r of candidateRows) {
+        const recR = getRec(r);
+        const hay = `${r.title_name || ''} ${r.anusuchi_title || ''} ${r.pdf_name || ''} ${recR?.summaryNepali || ''} ${recR?.updafaSummary || ''}`;
+        if (normalizeDocTokenForMatch(hay).replace(/\s+/g, '').includes(tok)) {
+          df++;
+        }
+      }
+      tokenDocFreq.set(tok, df);
+    }
+  }
+  const rarestTok =
+    foldedExpandedTokens.length >= 2
+      ? [...foldedExpandedTokens].sort(
+          (a, b) => (tokenDocFreq.get(a) || 99999) - (tokenDocFreq.get(b) || 99999)
+        )[0]
+      : '';
+  const rarestTokDf = rarestTok ? tokenDocFreq.get(rarestTok) || 0 : 0;
+
   const computeBrainRelevanceDelta = (row: LegalRow): number => {
     let delta = computeLearnedRuleDeltaForRow({ query: params.query, row }).totalDelta;
     const rec = getRec(row);
@@ -1573,25 +1635,47 @@ export async function runLocalPortalAiSearch(params: {
     );
     const titleNoSpace = titleDocNorm.replace(/\s+/g, '');
     const titleToks = titleDocNorm.split(/\s+/).filter(Boolean);
-    const pdfNorm = normalizeDocTokenForMatch(row.pdf_name || '');
+    const metaNorm = normalizeDocTokenForMatch(
+      `${row.pdf_name || ''} ${row.folder_name || ''} ${row.subfolder_name || ''}`
+    );
     const sumNorm = normalizeDocTokenForMatch(
       `${rec?.summaryNepali || ''} ${rec?.updafaSummary || ''}`
     );
-    const fullNoSpace = `${pdfNorm} ${titleDocNorm} ${sumNorm}`.replace(/\s+/g, '');
+    const fullNoSpace = `${metaNorm} ${titleDocNorm} ${sumNorm}`.replace(/\s+/g, '');
 
     let distinctiveHits = 0;
     let titleHits = 0;
+    let summaryDirectHits = 0;
+    let hitRarest = false;
     for (const tok of foldedExpandedTokens) {
-      if (titleNoSpace.includes(tok) || docTokenMatchScore(tok, titleDocNorm, titleNoSpace, titleToks) >= 0.85) {
+      const inTitle =
+        titleNoSpace.includes(tok) || docTokenMatchScore(tok, titleDocNorm, titleNoSpace, titleToks) >= 0.85;
+      const inSummary = sumNorm.replace(/\s+/g, '').includes(tok);
+      const inFull = inTitle || inSummary || fullNoSpace.includes(tok);
+      if (inTitle) {
         distinctiveHits++;
         titleHits++;
-      } else if (fullNoSpace.includes(tok)) {
+        if (tok === rarestTok) hitRarest = true;
+      } else if (inFull) {
         distinctiveHits++;
+        if (inSummary) summaryDirectHits++;
+        if (tok === rarestTok) hitRarest = true;
       }
     }
 
     if (titleHits > 0) delta += Math.min(260, titleHits * 110);
+    if (summaryDirectHits > 0) delta += Math.min(220, summaryDirectHits * 95);
     if (distinctiveHits > 0) delta += Math.min(180, distinctiveHits * 45);
+    if (foldedExpandedTokens.length >= 2 && distinctiveHits === foldedExpandedTokens.length) {
+      delta += 320;
+    }
+    if (rarestTok && rarestTokDf > 0 && rarestTokDf <= Math.max(40, Math.floor(candidateRows.length * 0.05))) {
+      if (hitRarest) {
+        delta += 380;
+      } else {
+        delta -= 240;
+      }
+    }
 
     // Deprioritize unrelated Constitution hits when query is clearly about a specific non-constitutional law term
     const isConst = isConstitutionDocument({
@@ -1925,11 +2009,23 @@ export async function runLocalPortalAiSearch(params: {
     }
   }
 
+  // Count distinct provisions across accepted candidates so top answer states exact coverage
+  const distinctProvisionKeys = new Set<string>();
+  for (const cand of gateResult.accepted) {
+    const dk = canonicalDedupDocKey(cand.row.pdf_name || cand.row.pdf_path) || cand.row.pdf_path;
+    const sk = `${dk}::${isAnusuchiRow(cand.row) ? 'A' : 'S'}:${normalizeSectionLookupKey(
+      getDisplaySectionId(cand.row) || cand.row.section_id || cand.row.anusuchi_id || cand.row.title_name || ''
+    )}`;
+    distinctProvisionKeys.add(sk);
+  }
+  const totalMatchedProvisionsCount = Math.max(answerItems.length, distinctProvisionKeys.size);
+
   // Synthesize a concise, question-aware Nepali answer directly from the matched summaries
   let spokenReply = synthesizeLocalBrainAnswer({
     rawQuery: params.query,
     items: answerItems,
     allRows: params.allRows,
+    totalMatchedCount: totalMatchedProvisionsCount,
   });
   const abstained = answerItems.length === 0;
   if (abstained) {
@@ -1950,6 +2046,7 @@ export async function runLocalPortalAiSearch(params: {
     exactLocked: false,
     answerEngine: 'ai-hybrid',
     abstained,
+    totalMatchedProvisionsCount,
   };
 }
 

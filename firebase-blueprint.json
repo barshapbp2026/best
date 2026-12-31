@@ -345,6 +345,60 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SabdakoshBatch": {
+      "title": "SabdakoshBatch",
+      "description": "Admin-staged chunked batch of verified Sabdakosh dictionary entries (up to 200 per document) used to export merged static data/sabdakosh.json to GitHub without Turso.",
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "sourceKey": {
+          "type": "string",
+          "enum": ["bhumi", "brihat", "other"]
+        },
+        "sourcePdfName": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "sourcePdfPath": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "entryCount": {
+          "type": "integer"
+        },
+        "entries": {
+          "type": "array",
+          "description": "Bounded list (1-200) of dehydrated SabdakoshEntry objects."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "batchId",
+        "sourceKey",
+        "sourcePdfName",
+        "sourcePdfPath",
+        "entryCount",
+        "entries",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -371,6 +425,12 @@
         "$ref": "#/entities/PdfSubmission"
       },
       "description": "User-submitted PDF upload metadata and approval queue."
+    },
+    "/sabdakosh_batches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/SabdakoshBatch"
+      },
+      "description": "Admin/Owner-only staged dictionary batches for exporting merged static data/sabdakosh.json to GitHub."
     }
   }
 }

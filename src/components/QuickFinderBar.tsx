@@ -97,6 +97,7 @@ interface QuickFinderBarProps {
   cachedPdfSummaries?: StoredPdfSummaryRecord[];
   sabdakoshEntries?: SabdakoshEntry[];
   onEnsureSabdakoshLoaded?: () => Promise<SabdakoshEntry[]> | void;
+  onRefreshSabdakosh?: () => Promise<SabdakoshEntry[] | void>;
   onEnsureAllRowsLoaded?: () => Promise<LegalRow[]>;
   onOpenModal: (row: LegalRow, contextList?: LegalRow[]) => void;
   onOpenPdf: (path: string, page: string, highlightText?: string) => void;
@@ -144,6 +145,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   cachedPdfSummaries,
   sabdakoshEntries = [],
   onEnsureSabdakoshLoaded,
+  onRefreshSabdakosh,
   onEnsureAllRowsLoaded,
   onOpenModal,
   onOpenPdf,
@@ -262,6 +264,41 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
 
   const [sabdakoshSourceFilter, setSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
   const [visualSabdakoshSourceFilter, setVisualSabdakoshSourceFilter] = useState<'all' | 'bhumi' | 'brihat'>('all');
+  const [refreshingSabdakosh, setRefreshingSabdakosh] = useState(false);
+  const [sabdakoshRefreshMsg, setSabdakoshRefreshMsg] = useState<string | null>(null);
+
+  const sabdakoshSourceCounts = useMemo(() => {
+    if (kindFilter !== 'sabdartha') {
+      return { all: sabdakoshEntries.length, bhumi: 0, brihat: 0 };
+    }
+    const bhumi = partitionSabdakoshEntries(sabdakoshEntries, 'bhumi').length;
+    const brihat = partitionSabdakoshEntries(sabdakoshEntries, 'brihat').length;
+    return { all: sabdakoshEntries.length, bhumi, brihat };
+  }, [sabdakoshEntries, kindFilter]);
+
+  const handleRefreshSabdakoshClick = async () => {
+    if (!onRefreshSabdakosh || refreshingSabdakosh) return;
+    setRefreshingSabdakosh(true);
+    setSabdakoshRefreshMsg(null);
+    try {
+      const updated = await onRefreshSabdakosh();
+      const list = Array.isArray(updated) ? updated : sabdakoshEntries;
+      const newBrihat = partitionSabdakoshEntries(list, 'brihat').length;
+      if (newBrihat > 0) {
+        setSabdakoshRefreshMsg(
+          `नेपाली बृहत् शब्दकोशका ${toDevaDigits(newBrihat)} शब्द सफलतापूर्वक लोड भए।`
+        );
+      } else {
+        setSabdakoshRefreshMsg(
+          `रिफ्रेस सम्पन्न: जम्मा ${toDevaDigits(list.length)} शब्द (बृहत् शब्दकोश अझै ० — Admin → शब्दकोश बाट Firestore सेभ गरी JSON/GitHub सिंक गर्नुहोस्)।`
+        );
+      }
+    } catch {
+      setSabdakoshRefreshMsg('शब्दकोश रिफ्रेस गर्न सकिएन। कृपया पुनः प्रयास गर्नुहोस्।');
+    } finally {
+      setRefreshingSabdakosh(false);
+    }
+  };
 
   const sabdakoshScopedEntries = useMemo(() => {
     if (kindFilter !== 'sabdartha') return [];
@@ -313,6 +350,19 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
   const [isSpeakingLocalAi, setIsSpeakingLocalAi] = useState(false);
   const localAiSeqRef = React.useRef(0);
 
+  // Hybrid Step 2: Optional cached "✨ सरल AI उत्तर" (calls /api/ask-ai-cache -> /api/ask-ai-generate)
+  const [simpleAiLoading, setSimpleAiLoading] = useState(false);
+  const [simpleAiError, setSimpleAiError] = useState('');
+  const [simpleAiResult, setSimpleAiResult] = useState<{
+    query: string;
+    answer: string;
+    model: string;
+    cached: boolean;
+    cacheTier?: string;
+    persistedToTurso?: boolean;
+  } | null>(null);
+  const [isSpeakingSimpleAi, setIsSpeakingSimpleAi] = useState(false);
+
   React.useEffect(() => {
     void hydrateSharedLearningRules();
   }, []);
@@ -347,8 +397,13 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
       if (!trimmed || activeKind === 'sabdartha') {
         setLocalAiResult(null);
         setLocalAiLoading(false);
+        setSimpleAiResult(null);
+        setSimpleAiError('');
         return;
       }
+      setSimpleAiResult(null);
+      setSimpleAiError('');
+      setIsSpeakingSimpleAi(false);
       const seq = ++localAiSeqRef.current;
       setLocalAiLoading(true);
       try {
@@ -378,6 +433,67 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
     },
     [allRows, cachedDafaMap, cachedPdfSummaries, documents, kindFilter, activePresetScope, onEnsureAllRowsLoaded]
   );
+
+  const handleAskSimpleAi = React.useCallback(async () => {
+    const q = submittedQuery.trim();
+    if (!q || !localAiResult || localAiResult.items.length === 0 || simpleAiLoading) return;
+    setSimpleAiLoading(true);
+    setSimpleAiError('');
+    try {
+      // 1. Check shared cache first (instant, $0)
+      const cacheRes = await safeFetchJson(
+        `/api/ask-ai-cache?q=${encodeURIComponent(q)}`,
+        { method: 'GET' }
+      );
+      if (cacheRes.ok && cacheRes.data?.hit && cacheRes.data?.answer) {
+        setSimpleAiResult({
+          query: q,
+          answer: String(cacheRes.data.answer),
+          model: String(cacheRes.data.model || 'cache'),
+          cached: true,
+          cacheTier: String(cacheRes.data.cacheTier || 'cache'),
+        });
+        return;
+      }
+
+      // 2. Cache miss -> generate grounded plain-Nepali answer via rotating server-side Gemini keys
+      const sourceItems = localAiResult.items.slice(0, 5).map(it => ({
+        pdfName: it.cleanPdfTitle || it.pdfName,
+        sectionCitation: it.sectionCitation,
+        sectionTitle: it.sectionTitle,
+        page: String(it.page || ''),
+        summary: String(it.conciseSummary || '').slice(0, 900),
+      }));
+      const genRes = await safeFetchJson('/api/ask-ai-generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query: q,
+          items: sourceItems,
+          totalMatchedProvisionsCount:
+            localAiResult.totalMatchedProvisionsCount || localAiResult.items.length,
+        }),
+      });
+      if (!genRes.ok || !genRes.data?.answer) {
+        setSimpleAiError(
+          genRes.data?.error || 'सरल AI उत्तर तयार गर्न सकिएन। कृपया केही बेरपछि पुनः प्रयास गर्नुहोस्।'
+        );
+        return;
+      }
+      setSimpleAiResult({
+        query: q,
+        answer: String(genRes.data.answer),
+        model: String(genRes.data.model || 'gemini'),
+        cached: Boolean(genRes.data.cached),
+        cacheTier: genRes.data.cacheTier ? String(genRes.data.cacheTier) : undefined,
+        persistedToTurso: Boolean(genRes.data.persistedToTurso),
+      });
+    } catch (err: any) {
+      setSimpleAiError(err?.message || 'सर्भरसँग सम्पर्क हुन सकेन।');
+    } finally {
+      setSimpleAiLoading(false);
+    }
+  }, [submittedQuery, localAiResult, simpleAiLoading]);
 
   React.useEffect(() => {
     if (externalVoiceQuery?.text) {
@@ -931,6 +1047,9 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                   setSubmittedQuery('');
                   setAiResult(null);
                   setLocalAiResult(null);
+                  setSimpleAiResult(null);
+                  setSimpleAiError('');
+                  setIsSpeakingSimpleAi(false);
                   setAiError('');
                   setLastAiQueryKey('');
                 }}
@@ -1370,6 +1489,11 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                   <Folder className="w-3 h-3 text-amber-700" />
                   <span>दायरा: {localAiResult.scope.scopeDecision.scopeBadge}</span>
                 </span>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-800 border border-slate-300 text-[11px]">
+                  <span>
+                    जम्मा {toDevaDigits(localAiResult.totalMatchedProvisionsCount || localAiResult.items.length)} मुख्य दफा/नियम
+                  </span>
+                </span>
                 {(localAiResult.usedMiniLmClauseRank || localAiResult.brainMeta?.usedPrecomputedVectors) && (
                   <span className="text-[10px] font-semibold text-indigo-700">
                     {localAiResult.usedMiniLmClauseRank
@@ -1378,42 +1502,128 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                   </span>
                 )}
               </div>
-              {localAiResult.spokenReply && (
+              <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  disabled={simpleAiLoading}
                   onClick={() => {
-                    if (isSpeakingLocalAi) {
-                      stopLocalNepaliSpeech();
-                      setIsSpeakingLocalAi(false);
-                    } else {
-                      setIsSpeakingLocalAi(true);
-                      speakLocalNepaliText(
-                        localAiResult.spokenReply,
-                        () => setIsSpeakingLocalAi(false),
-                        `स्थानीय AI उत्तर: ${submittedQuery.slice(0, 28)}`
-                      );
-                    }
+                    void handleAskSimpleAi();
                   }}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                    isSpeakingLocalAi
-                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  }`}
+                  title="AI ले तलका सारांशकै आधारमा सरल नेपालीमा सम्झाउनेछ (क्याससहित)"
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:bg-indigo-400 text-white text-xs font-bold cursor-pointer transition-colors"
                 >
-                  {isSpeakingLocalAi ? (
-                    <>
-                      <VolumeX className="w-3.5 h-3.5" />
-                      <span>सुनाउन रोक्नुहोस्</span>
-                    </>
+                  {simpleAiLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <>
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>आवाजमा सुनाउनुहोस्</span>
-                    </>
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
                   )}
+                  <span>{simpleAiLoading ? 'तयार हुँदैछ...' : 'सरल AI उत्तर'}</span>
                 </button>
-              )}
+                {localAiResult.spokenReply && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isSpeakingLocalAi) {
+                        stopLocalNepaliSpeech();
+                        setIsSpeakingLocalAi(false);
+                      } else {
+                        setIsSpeakingLocalAi(true);
+                        speakLocalNepaliText(
+                          localAiResult.spokenReply,
+                          () => setIsSpeakingLocalAi(false),
+                          `स्थानीय AI उत्तर: ${submittedQuery.slice(0, 28)}`
+                        );
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
+                      isSpeakingLocalAi
+                        ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    }`}
+                  >
+                    {isSpeakingLocalAi ? (
+                      <>
+                        <VolumeX className="w-3.5 h-3.5" />
+                        <span>सुनाउन रोक्नुहोस्</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5" />
+                        <span>आवाजमा सुनाउनुहोस्</span>
+                      </>
+                    )}
+                  </button>
+                )}
+              </div>
             </div>
+
+            {simpleAiError && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 flex items-center gap-2">
+                <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>{simpleAiError}</span>
+              </div>
+            )}
+
+            {simpleAiResult && simpleAiResult.query === submittedQuery.trim() && (
+              <div className="rounded-lg bg-gradient-to-br from-indigo-50 via-white to-violet-50/60 border border-indigo-300 px-3 py-2.5 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-indigo-950">
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span>सरल नेपालीमा AI व्याख्या</span>
+                    <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${
+                      simpleAiResult.cached
+                        ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                        : 'bg-indigo-100 text-indigo-900 border-indigo-200'
+                    }`}>
+                      {simpleAiResult.cached
+                        ? 'क्यासबाट (० AI शुल्क)'
+                        : simpleAiResult.persistedToTurso
+                        ? 'क्यासमा सेभ भयो'
+                        : 'नयाँ उत्तर'}
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">
+                      {simpleAiResult.model}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isSpeakingSimpleAi) {
+                        stopLocalNepaliSpeech();
+                        setIsSpeakingSimpleAi(false);
+                      } else {
+                        setIsSpeakingSimpleAi(true);
+                        speakLocalNepaliText(
+                          simpleAiResult.answer,
+                          () => setIsSpeakingSimpleAi(false),
+                          `सरल AI व्याख्या: ${submittedQuery.slice(0, 24)}`
+                        );
+                      }
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                      isSpeakingSimpleAi
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    }`}
+                  >
+                    {isSpeakingSimpleAi ? (
+                      <>
+                        <VolumeX className="w-3 h-3" />
+                        <span>रोक्नुहोस्</span>
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3 h-3" />
+                        <span>सुनाउनुहोस्</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+                <p className="text-xs sm:text-sm text-slate-900 leading-relaxed whitespace-pre-line">
+                  {simpleAiResult.answer}
+                </p>
+              </div>
+            )}
 
             {localAiResult.spokenReply && (
               <div className="rounded-lg bg-white/95 border border-indigo-200 px-3 py-2 text-xs sm:text-sm text-slate-900 leading-relaxed font-medium">
@@ -1745,7 +1955,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                   </>
                 )}
               </span>
-              <div className="inline-flex items-center bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
+              <div className="inline-flex items-center flex-wrap bg-amber-100/70 p-0.5 rounded-lg border border-amber-200 text-[11px]">
                 <button
                   type="button"
                   onClick={() => handleSelectSabdakoshSource('all')}
@@ -1755,7 +1965,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                       : 'text-amber-900 hover:bg-amber-200/60'
                   }`}
                 >
-                  दुवै शब्दकोश
+                  दुवै शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.all)})
                 </button>
                 <button
                   type="button"
@@ -1766,7 +1976,7 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                       : 'text-amber-900 hover:bg-amber-200/60'
                   }`}
                 >
-                  भूमि शब्दकोश
+                  भूमि शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.bhumi)})
                 </button>
                 <button
                   type="button"
@@ -1777,9 +1987,21 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
                       : 'text-amber-900 hover:bg-amber-200/60'
                   }`}
                 >
-                  नेपाली बृहत् शब्दकोश
+                  नेपाली बृहत् शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.brihat)})
                 </button>
               </div>
+              {onRefreshSabdakosh && (
+                <button
+                  type="button"
+                  onClick={handleRefreshSabdakoshClick}
+                  disabled={refreshingSabdakosh}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                  title="GitHub/सर्भरबाट शब्दकोश पुनः लोड गर्नुहोस्"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingSabdakosh ? 'animate-spin' : ''}`} />
+                  <span>{refreshingSabdakosh ? 'लोड हुँदै...' : 'रिफ्रेस'}</span>
+                </button>
+              )}
             </div>
             <button
               type="button"
@@ -1789,6 +2011,27 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
               दफा खोजमा फर्कनुहोस् ✕
             </button>
           </div>
+
+          {sabdakoshSourceCounts.brihat === 0 && (
+            <div className="rounded-lg border border-amber-300 bg-amber-100/70 px-3 py-2 text-[11px] text-amber-950 flex items-start gap-2">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div>
+                  <strong>नेपाली बृहत् शब्दकोश हाल लोड भएको छैन ({toDevaDigits(0)} शब्द)।</strong>{' '}
+                  अहिले केवल <strong>भूमि शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.bhumi)} शब्द)</strong> मात्र उपलब्ध छ।
+                </div>
+                <div className="text-amber-900/90">
+                  पूर्ण हुबहु शब्दार्थका लागि <strong>Admin → शब्दकोश</strong> बाट बाह्य AI का शब्द <strong>Firestore</strong> मा सेभ गरी <strong>JSON डाउनलोड / GitHub सिंक</strong> (<span className="font-mono">data/sabdakosh.json</span>) गर्नुहोस्।
+                </div>
+              </div>
+            </div>
+          )}
+
+          {sabdakoshRefreshMsg && (
+            <div className="rounded-lg border border-amber-200 bg-white px-3 py-1.5 text-[11px] text-amber-900 font-medium">
+              {sabdakoshRefreshMsg}
+            </div>
+          )}
 
           {!hasSubmittedQuery && (
             <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs text-amber-950 space-y-2">
@@ -1939,8 +2182,20 @@ export const QuickFinderBar: React.FC<QuickFinderBarProps> = ({
           </div>
           )}
           {hasSubmittedQuery && sabdakoshMatches.length === 0 && (
-            <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900">
-              “{submittedQuery.trim()}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को नेपाली वा Phonetic English शब्द टाइप गरी खोज्नुहोस्।
+            <div className="rounded-lg bg-amber-50 border border-amber-200 p-4 text-center text-xs text-amber-900 space-y-1">
+              {sabdakoshSourceCounts.brihat === 0 && visualSabdakoshSourceFilter === 'brihat' ? (
+                <div>
+                  नेपाली बृहत् शब्दकोश हाल लोड भएको छैन ({toDevaDigits(0)} शब्द)। कृपया <strong>भूमि शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.bhumi)})</strong> छान्नुहोस् वा Admin → शब्दकोश बाट <strong>Firestore → GitHub JSON</strong> अपडेट गर्नुहोस्।
+                </div>
+              ) : sabdakoshSourceCounts.brihat === 0 ? (
+                <div>
+                  “{submittedQuery.trim()}” हाल उपलब्ध भूमि शब्दकोश ({toDevaDigits(sabdakoshSourceCounts.bhumi)} शब्द) मा फेला परेन। नेपाली बृहत् शब्दकोश हाल लोड भएको छैन ({toDevaDigits(0)} शब्द)।
+                </div>
+              ) : (
+                <div>
+                  “{submittedQuery.trim()}” शब्दकोशमा फेला परेन। कृपया हिज्जे जाँच्नुहोस् वा अर्को नेपाली वा Phonetic English शब्द टाइप गरी खोज्नुहोस्।
+                </div>
+              )}
             </div>
           )}
         </div>

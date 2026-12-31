@@ -190,6 +190,33 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    // Entity validator: SabdakoshBatch (Admin/Owner staging vault for GitHub JSON export)
+    function isValidSabdakoshBatch(data, batchId) {
+      return data.keys().hasAll([
+          'batchId', 'sourceKey', 'sourcePdfName', 'sourcePdfPath',
+          'entryCount', 'entries', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'batchId', 'sourceKey', 'sourcePdfName', 'sourcePdfPath',
+          'entryCount', 'entries', 'updatedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.batchId) &&
+        data.batchId == batchId &&
+        data.sourceKey in ['bhumi', 'brihat', 'other'] &&
+        isValidString(data.sourcePdfName, 0, 300) &&
+        isValidString(data.sourcePdfPath, 0, 500) &&
+        data.entryCount is int && data.entryCount >= 1 && data.entryCount <= 200 &&
+        data.entries is list &&
+        data.entries.size() >= 1 &&
+        data.entries.size() <= 200 &&
+        data.entries.size() == data.entryCount &&
+        data.entries[0] is map &&
+        isValidString(data.updatedByUid, 1, 128) &&
+        data.updatedByUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // Connection probe collection (read-only ping)
     match /test/{probeId} {
       allow get: if isValidId(probeId) && probeId == 'connection';
@@ -312,6 +339,31 @@ service cloud.firestore {
         isValidString(incoming().email, 3, 254) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['email']);
       allow delete: if isValidId(adminUid) && canManageStore();
+    }
+
+    // Admin/Owner-only Sabdakosh Staging Batches (public users read static GitHub data/sabdakosh.json)
+    match /sabdakosh_batches/{batchId} {
+      allow get: if isValidId(batchId) && canManageStore();
+      allow list: if canManageStore();
+
+      allow create: if isValidId(batchId) &&
+        canManageStore() &&
+        isValidSabdakoshBatch(incoming(), batchId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isValidId(batchId) &&
+        canManageStore() &&
+        isValidSabdakoshBatch(incoming(), batchId) &&
+        incoming().batchId == existing().batchId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'sourceKey', 'sourcePdfName', 'sourcePdfPath',
+          'entryCount', 'entries', 'updatedByUid', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(batchId) && canManageStore();
     }
   }
 }

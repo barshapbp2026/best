@@ -902,6 +902,21 @@ export default function App() {
     return res.entries;
   }, []);
 
+  const refreshSabdakoshState = useCallback(async (): Promise<SabdakoshEntry[]> => {
+    const res = await fetchSabdakoshFromTursoOrStatic({
+      forceRefresh: true,
+      onBackgroundUpdate: updatedEntries => {
+        if (isMountedRef.current) {
+          startTransition(() => setSabdakoshEntries(updatedEntries));
+        }
+      },
+    });
+    if (isMountedRef.current) {
+      startTransition(() => setSabdakoshEntries(res.entries));
+    }
+    return res.entries;
+  }, []);
+
   const ensureUpdafaState = useCallback(async (): Promise<PdfUpdafaInventoryRecord[]> => {
     const records = await ensureUpdafaInventoryLoaded();
     if (records.length > 0 && isMountedRef.current) {
@@ -2898,6 +2913,7 @@ export default function App() {
           cachedPdfSummaries={cachedPdfSummaries}
           sabdakoshEntries={sabdakoshEntries}
           onEnsureSabdakoshLoaded={ensureSabdakoshState}
+          onRefreshSabdakosh={refreshSabdakoshState}
           onEnsureAllRowsLoaded={ensureAllRowsLoaded}
           onOpenModal={handleOpenModal}
           onOpenPdf={handleOpenPdf}
@@ -3384,6 +3400,9 @@ export default function App() {
                   sabdakoshEntries={sabdakoshEntries}
                   onRefreshSabdakosh={async (force = true) => {
                     await refreshMasterStore(force);
+                  }}
+                  onReplaceSabdakoshEntries={entries => {
+                    startTransition(() => setSabdakoshEntries(entries));
                   }}
                   allRows={allRows}
                   cachedDafaMap={cachedDafaMap}

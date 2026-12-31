@@ -6,6 +6,7 @@ import {
   upsertSabdakoshEntriesToTursoAndGitHub,
   deleteSabdakoshEntryFromTursoAndGitHub,
   syncSabdakoshToGitHub,
+  commitSabdakoshDatasetToGitHub,
   verifyFirebaseTokenAndResolveRole,
 } from '../src/services/tursoGitHubStore.js';
 import type { SabdakoshEntry } from '../src/types.js';
@@ -187,7 +188,7 @@ export default async function handler(req: any, res: any) {
         return res.status(200).json({ success: true, ...result });
       }
 
-      // 3. Explicit sync to GitHub
+      // 3. Explicit sync to GitHub (Turso -> GitHub)
       if (action === 'sync-github') {
         const syncResult = await syncSabdakoshToGitHub(body.commitMessage);
         const current = await readSabdakoshFromTurso();
@@ -195,6 +196,27 @@ export default async function handler(req: any, res: any) {
           success: true,
           githubSync: syncResult,
           totalEntries: current.totalEntries,
+        });
+      }
+
+      // 3b. Direct JSON commit to GitHub (Firestore staging -> GitHub, zero Turso required)
+      if (action === 'commit-json') {
+        const list = Array.isArray(body.entries) ? body.entries : [];
+        if (list.length === 0) {
+          return res.status(400).json({
+            success: false,
+            error: 'GitHub मा commit गर्न कम्तीमा १ शब्दकोश प्रविष्टि आवश्यक छ।',
+          });
+        }
+        const committed = await commitSabdakoshDatasetToGitHub(list, {
+          source: body.source ? String(body.source) : undefined,
+          sourcePdfName: body.sourcePdfName ? String(body.sourcePdfName) : undefined,
+          sourcePdfPath: body.sourcePdfPath ? String(body.sourcePdfPath) : undefined,
+          commitMessage: body.commitMessage ? String(body.commitMessage) : undefined,
+        });
+        return res.status(200).json({
+          success: true,
+          ...committed,
         });
       }
 

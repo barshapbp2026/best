@@ -88,11 +88,13 @@ export function parseBulkGeminiKeys(rawText: string | undefined): string[] {
     .join('\n');
 
   const results: string[] = [];
-  for (const token of noComments.split(/[\s,;="'`:]+/)) {
+  const seen = new Set<string>();
+  for (const token of noComments.split(/[\s,;="'`:\[\]{}]+/)) {
     const clean = token.trim();
     if (!clean) continue;
-    if (/^GEMINI_API_KEY/i.test(clean)) continue;
-    if (isValidKeyCandidate(clean)) {
+    if (/^GEMINI_API_KEY(?:_\d+)?$/i.test(clean)) continue;
+    if (isValidKeyCandidate(clean) && !seen.has(clean)) {
+      seen.add(clean);
       results.push(clean);
     }
   }
@@ -184,13 +186,9 @@ export async function verifyAllGeminiKeys(
   model = 'gemini-4-hydrogen'
 ): Promise<KeyVerificationResult[]> {
   const rawSlots: { slot: string; raw: string | undefined }[] = [];
-  for (let i = 1; i <= 6; i++) {
+  for (let i = 1; i <= 10; i++) {
     const name = `GEMINI_API_KEY_${i}`;
     rawSlots.push({ slot: name, raw: process.env[name] });
-  }
-  for (let i = 7; i <= 10; i++) {
-    const name = `GEMINI_API_KEY_${i}`;
-    if (process.env[name]) rawSlots.push({ slot: name, raw: process.env[name] });
   }
 
   const listRaw = process.env.GEMINI_API_KEYS || '';

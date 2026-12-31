@@ -32,6 +32,14 @@
       "destination": "/api/updafa-inventory?__sub=scan"
     },
     {
+      "source": "/api/ask-ai-cache",
+      "destination": "/api/ask-ai?__sub=cache"
+    },
+    {
+      "source": "/api/ask-ai-generate",
+      "destination": "/api/ask-ai?__sub=generate"
+    },
+    {
       "source": "/((?!api/|assets/|data/|pdfs/|pdfjs/).*)",
       "destination": "/index.html"
     }

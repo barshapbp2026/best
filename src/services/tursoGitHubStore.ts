@@ -321,6 +321,15 @@ export function isTursoConfigured(): boolean {
   return Boolean(url);
 }
 
+export async function getOptionalTursoClient(): Promise<Client | null> {
+  if (!isTursoConfigured()) return null;
+  try {
+    return getTursoClient();
+  } catch {
+    return null;
+  }
+}
+
 function getTursoClient(): Client {
   const url = stripWrappingQuotes(process.env.TURSO_DATABASE_URL);
   const authToken = stripWrappingQuotes(process.env.TURSO_AUTH_TOKEN);
@@ -3815,6 +3824,48 @@ export async function syncSabdakoshToGitHub(
     dataset,
     commitMessage || `Sync data/sabdakosh.json to GitHub (${storageEntries.length} dictionary entries)`
   );
+}
+
+export async function commitSabdakoshDatasetToGitHub(
+  rawEntries: Partial<SabdakoshEntry>[],
+  options?: {
+    source?: string;
+    sourcePdfName?: string;
+    sourcePdfPath?: string;
+    commitMessage?: string;
+  }
+): Promise<{
+  totalEntries: number;
+  githubSync: GitHubSyncResult;
+}> {
+  const storageEntries: SabdakoshEntry[] = rawEntries
+    .filter(e => e && String(e.word || '').trim() && String(e.meaningNepali || '').trim())
+    .map(e =>
+      dehydrateSabdakoshEntryForStorage({
+        ...(e as SabdakoshEntry),
+        id: String(e.id || '').trim() || `sab_${crypto.createHash('sha256').update(String(e.word || '').trim()).digest('hex').slice(0, 16)}`,
+        word: String(e.word || '').trim(),
+        meaningNepali: String(e.meaningNepali || '').trim(),
+      })
+    );
+  const dataset: SabdakoshDataset = {
+    updatedAt: new Date().toISOString(),
+    source: options?.source || 'Nepal Legal Portal Sabdakosh (Static JSON via Firestore Staging)',
+    totalEntries: storageEntries.length,
+    ...(options?.sourcePdfName ? { sourcePdfName: options.sourcePdfName } : {}),
+    ...(options?.sourcePdfPath ? { sourcePdfPath: options.sourcePdfPath } : {}),
+    entries: storageEntries,
+  };
+  const githubSync = await commitJsonFileToGitHub(
+    'data/sabdakosh.json',
+    dataset,
+    options?.commitMessage ||
+      `Update data/sabdakosh.json from Firestore staging (${storageEntries.length} dictionary entries)`
+  );
+  return {
+    totalEntries: storageEntries.length,
+    githubSync,
+  };
 }
 
 // ============================================================================

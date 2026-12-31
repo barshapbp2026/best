@@ -53,6 +53,7 @@ const getUserGeminiKeyApiMod = cachedImport(() => import('./api/user-gemini-key.
 const getUpdafaInventoryApiMod = cachedImport(() => import('./api/updafa-inventory.js'));
 const getSabdakoshApiMod = cachedImport(() => import('./api/sabdakosh.js'));
 const getSyncParityApiMod = cachedImport(() => import('./api/sync-parity.js'));
+const getAskAiApiMod = cachedImport(() => import('./api/ask-ai.js'));
 const getTursoStoreMod = cachedImport(() => import('./src/services/tursoGitHubStore.js'));
 const getUpdafaInventoryServiceMod = cachedImport(() => import('./src/services/updafaInventoryService.js'));
 
@@ -407,6 +408,20 @@ app.all('/api/sync-parity', express.json({ limit: '1mb' }), async (req, res) => 
 });
 app.all('/api/user-gemini-key', express.json({ limit: '64kb' }), async (req, res) => {
   const { default: handler } = await getUserGeminiKeyApiMod();
+  return handler(req, res);
+});
+app.all('/api/ask-ai', express.json({ limit: '64kb' }), async (req, res) => {
+  const { default: handler } = await getAskAiApiMod();
+  return handler(req, res);
+});
+app.all('/api/ask-ai-cache', express.json({ limit: '64kb' }), async (req, res) => {
+  (req.query as Record<string, any>).__sub = 'cache';
+  const { default: handler } = await getAskAiApiMod();
+  return handler(req, res);
+});
+app.all('/api/ask-ai-generate', express.json({ limit: '64kb' }), async (req, res) => {
+  (req.query as Record<string, any>).__sub = 'generate';
+  const { default: handler } = await getAskAiApiMod();
   return handler(req, res);
 });
 

@@ -2694,35 +2694,10 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
     prevSig = '';
   }
 
-  // On normal page loads, return IDB/static immediately while checking Turso delta-head silently in background
+  // On normal page loads, serve IDB/static JSON ONLY (no repeated Turso or Firestore polling)
   if (!options?.forceRefresh) {
-    const scheduleSabdaBg = (baseEntries: SabdakoshEntry[]) => {
-      if (typeof window === 'undefined' || !options?.onBackgroundUpdate || options?.cacheOnly) return;
-      const now = Date.now();
-      if (lastTursoFallbackMemoryAt > 0 && now - lastTursoFallbackMemoryAt < TURSO_FALLBACK_COOLDOWN_MS) {
-        return;
-      }
-      if (now - lastSabdakoshBgCheckAt < DELTA_CHECK_MIN_INTERVAL_MS) return;
-      lastSabdakoshBgCheckAt = now;
-      scheduleIdleTask(() => {
-        void fetchDeltaHeadFromServer()
-          .then(async headResp => {
-            if (headResp.fallbackUsed || !headResp.deltaHead) return;
-            const head = headResp.deltaHead;
-            if (head.totalSabdakosh > baseEntries.length || (head.totalSabdakosh > 0 && baseEntries.length === 0)) {
-              const refreshed = await fetchSabdakoshFromTursoOrStatic({ forceRefresh: true });
-              if (refreshed.entries.length > baseEntries.length) {
-                options.onBackgroundUpdate?.(refreshed.entries);
-              }
-            }
-          })
-          .catch(() => null);
-      }, 2200);
-    };
-
     if (cachedIdb?.records && cachedIdb.records.length > 0) {
       const hydratedCached = hydrateSabdakoshEntries(cachedIdb.records);
-      scheduleSabdaBg(hydratedCached);
       return {
         entries: hydratedCached,
         source: 'github',
@@ -2738,7 +2713,6 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
     }
     const staticData = await fetchStaticSabdakoshSnapshot();
     const entries = staticData || [];
-    scheduleSabdaBg(entries);
     return {
       entries,
       source: 'github',
@@ -2799,6 +2773,56 @@ export function ensureSabdakoshLoaded() {
     });
   }
   return sabdakoshLoadInFlight;
+}
+
+export async function cacheSabdakoshEntriesLocally(entries: SabdakoshEntry[]): Promise<void> {
+  const hydrated = hydrateSabdakoshEntries(entries);
+  try {
+    localStorage.setItem(SABDAKOSH_STATIC_SIG_KEY, `${hydrated.length}:firestore-local`);
+  } catch {
+    // ignore storage quota
+  }
+  await idbSet<CachedCollectionPayload<SabdakoshEntry>>(IDB_SABDAKOSH_CACHE_KEY, {
+    records: hydrated,
+    fetchedAt: Date.now(),
+  }).catch(() => null);
+}
+
+export async function commitSabdakoshJsonViaServer(payload: {
+  entries: SabdakoshEntry[];
+  source?: string;
+  sourcePdfName?: string;
+  sourcePdfPath?: string;
+  commitMessage?: string;
+}): Promise<{
+  synced: boolean;
+  totalEntries: number;
+  error?: string;
+}> {
+  const user = getActiveAuthUser();
+  if (!user) {
+    throw new Error('प्रमाणीकरण आवश्यक छ। कृपया पहिले Google Sign-In गर्नुहोस्।');
+  }
+  const idToken = await user.getIdToken();
+  const { ok, data } = await safeFetchJson('/api/sabdakosh', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      action: 'commit-json',
+      ...payload,
+    }),
+  });
+  if (!ok || !data?.success) {
+    throw new Error(data?.error || 'GitHub मा data/sabdakosh.json commit गर्न सकिएन।');
+  }
+  return {
+    synced: Boolean(data.githubSync?.synced),
+    totalEntries: Number(data.totalEntries || payload.entries.length),
+    error: data.githubSync?.error ? String(data.githubSync.error) : undefined,
+  };
 }
 
 export async function saveSabdakoshEntriesViaServer(payload: {
