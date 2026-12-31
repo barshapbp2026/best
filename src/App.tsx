@@ -2725,7 +2725,11 @@ export default function App() {
     <div className="min-h-screen bg-[#F5F2EB] text-[#1C1917] flex flex-col font-sans">
       {/* Top Navbar */}
       <Navbar
-        totalRows={allRows.length}
+        totalRows={
+          allRowsLoaded && allRows.length > 0
+            ? allRows.length
+            : documents.reduce((sum, d) => sum + (Number(d.totalRows) || 0), 0) || allRows.length
+        }
         totalDocs={documents.length}
         isAdminOrOwner={isAdminOrOwner}
         isOwner={isOwner}

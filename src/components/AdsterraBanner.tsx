@@ -99,12 +99,27 @@ export const AdsterraBanner: React.FC<AdsterraBannerProps> = ({
     return pagesDev ? PAGES_DEV_DESKTOP_HORIZONTAL_CONFIG : DESKTOP_HORIZONTAL_CONFIG;
   }, [isDesktop, slot]);
 
-  const externalAdHostUrl = String((import.meta as any).env?.VITE_AD_HOST_URL || '')
+  const configuredAdHostUrl = String((import.meta as any).env?.VITE_AD_HOST_URL || '')
     .trim()
     .replace(/\/+$/, '');
+  const externalAdHostUrl =
+    configuredAdHostUrl && /^https?:\/\//i.test(configuredAdHostUrl)
+      ? configuredAdHostUrl
+      : 'https://merodafa-ads.pages.dev';
   const externalBannerSrc = useMemo(() => {
     if (!externalAdHostUrl || !/^https?:\/\//i.test(externalAdHostUrl)) return '';
-    return `${externalAdHostUrl}/banner.html?key=${encodeURIComponent(config.key)}`;
+    const bannerPath = /\.pages\.dev$/i.test(
+      (() => {
+        try {
+          return new URL(externalAdHostUrl).hostname;
+        } catch {
+          return '';
+        }
+      })()
+    )
+      ? '/banner'
+      : '/banner.html';
+    return `${externalAdHostUrl}${bannerPath}?key=${encodeURIComponent(config.key)}`;
   }, [externalAdHostUrl, config.key]);
 
   const srcDoc = useMemo(() => {
