@@ -17,9 +17,19 @@ export function isStaleChunkError(error: unknown): boolean {
   );
 }
 
+let memoryReloadAttempted = false;
+
 export function tryReloadOnceForStaleChunk(force = false): boolean {
   if (typeof window === 'undefined') return false;
+  if (!force && memoryReloadAttempted) return false;
+
+  let canReload = force;
   try {
+    const url = new URL(window.location.href);
+    const paramTs = Number(url.searchParams.get('_v') || 0);
+    if (!force && Number.isFinite(paramTs) && paramTs > 0 && Date.now() - paramTs < RELOAD_COOLDOWN_MS) {
+      return false;
+    }
     if (!force) {
       const lastRaw = window.sessionStorage.getItem(RELOAD_GUARD_KEY);
       const lastTs = lastRaw ? Number(lastRaw) : 0;
@@ -28,17 +38,22 @@ export function tryReloadOnceForStaleChunk(force = false): boolean {
       }
     }
     window.sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()));
+    canReload = true;
+  } catch {
+    // Storage denied (Incognito/WebView): still allow at most one reload via URL param guard
+    canReload = true;
+  }
+
+  if (!canReload) return false;
+  memoryReloadAttempted = true;
+
+  try {
     const url = new URL(window.location.href);
     url.searchParams.set('_v', String(Date.now()));
     window.location.replace(url.toString());
     return true;
   } catch {
-    try {
-      window.location.reload();
-      return true;
-    } catch {
-      return false;
-    }
+    return false;
   }
 }
 

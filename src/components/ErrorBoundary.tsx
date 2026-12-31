@@ -65,6 +65,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         <h3 className="text-sm sm:text-base font-bold text-slate-900">
           {this.state.isChunkError
             ? 'पोर्टलको नयाँ संस्करण अपडेट भयो'
+            : /localStorage|sessionStorage|indexedDB|Access is denied|SecurityError/i.test(this.state.message)
+            ? 'ब्राउजरले Storage (डेटा) रोकेको छ'
             : this.props.sectionLabel
             ? `${this.props.sectionLabel} लोड गर्दा समस्या आयो`
             : 'यो भाग लोड गर्दा प्राविधिक समस्या आयो'}
@@ -72,6 +74,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
         <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
           {this.state.isChunkError
             ? 'ब्राउजरमा पुरानो फाइल रहेकोले पेज एकपटक रिफ्रेस गर्नुपर्छ। कृपया तलको बटन थिच्नुहोस्।'
+            : /localStorage|sessionStorage|indexedDB|Access is denied|SecurityError/i.test(this.state.message)
+            ? 'Messenger/Facebook वा Private Mode ले स्टोरेज रोकेको हुन सक्छ। कृपया सिधै Chrome वा Safari ब्राउजरमा खोल्नुहोस्।'
             : 'बाँकी पोर्टल सुरक्षित छ। कृपया तलको बटन थिचेर पुनः प्रयास गर्नुहोस्।'}
         </p>
         {!this.state.isChunkError && this.state.message && (

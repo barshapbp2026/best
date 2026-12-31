@@ -39,11 +39,14 @@ function createEmptyVoiceMemory(): VoiceUserMemory {
 }
 
 export function getStoredVoiceMemory(): VoiceUserMemory {
-  if (typeof window === 'undefined' || !window.localStorage) {
+  if (typeof window === 'undefined') {
     return createEmptyVoiceMemory();
   }
   try {
-    const raw = localStorage.getItem(VOICE_MEMORY_STORAGE_KEY);
+    if (!window.localStorage) {
+      return createEmptyVoiceMemory();
+    }
+    const raw = window.localStorage.getItem(VOICE_MEMORY_STORAGE_KEY);
     if (!raw) return createEmptyVoiceMemory();
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return createEmptyVoiceMemory();

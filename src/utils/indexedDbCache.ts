@@ -11,13 +11,18 @@ export interface CachedCollectionPayload<T> {
 let sharedDbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openCacheDb(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || !('indexedDB' in window)) {
+  if (typeof window === 'undefined') {
     return Promise.resolve(null);
   }
   if (sharedDbPromise) return sharedDbPromise;
 
   sharedDbPromise = new Promise(resolve => {
     try {
+      if (!('indexedDB' in window) || !window.indexedDB) {
+        sharedDbPromise = null;
+        resolve(null);
+        return;
+      }
       const req = window.indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = () => {
         const db = req.result;

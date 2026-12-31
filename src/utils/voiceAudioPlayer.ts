@@ -703,10 +703,14 @@ const TTS_IDB_MAX_ENTRIES = 160;
 let ttsIdbPromise: Promise<IDBDatabase | null> | null = null;
 
 function openTtsCacheDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   if (ttsIdbPromise) return ttsIdbPromise;
   ttsIdbPromise = new Promise(resolve => {
     try {
+      if (typeof indexedDB === 'undefined' || !indexedDB) {
+        ttsIdbPromise = null;
+        resolve(null);
+        return;
+      }
       const req = indexedDB.open(TTS_IDB_NAME, 1);
       req.onupgradeneeded = () => {
         const db = req.result;

@@ -142,9 +142,12 @@ async function getOrCreateExtractor(): Promise<any> {
 }
 
 function openVectorDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
   return new Promise(resolve => {
     try {
+      if (typeof indexedDB === 'undefined' || !indexedDB) {
+        resolve(null);
+        return;
+      }
       const req = indexedDB.open(EMBED_IDB_NAME, 1);
       req.onupgradeneeded = () => {
         const db = req.result;

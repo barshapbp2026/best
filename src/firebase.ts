@@ -6,6 +6,7 @@ import {
   GoogleAuthProvider,
   indexedDBLocalPersistence,
   initializeAuth,
+  inMemoryPersistence,
   type Auth,
 } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -22,6 +23,7 @@ function createAuthInstance(): Auth {
         indexedDBLocalPersistence,
         browserLocalPersistence,
         browserSessionPersistence,
+        inMemoryPersistence,
       ],
     });
   } catch {

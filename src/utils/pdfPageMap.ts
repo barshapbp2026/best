@@ -132,8 +132,9 @@ export function normalizePdfOffsetKey(pdfPathOrName: string): string {
 }
 
 function readUserOffsetsMap(): Record<string, number> {
-  if (typeof window === 'undefined' || !window.localStorage) return {};
+  if (typeof window === 'undefined') return {};
   try {
+    if (!window.localStorage) return {};
     const raw = window.localStorage.getItem(USER_OFFSET_STORAGE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw);
@@ -144,8 +145,9 @@ function readUserOffsetsMap(): Record<string, number> {
 }
 
 function writeUserOffsetsMap(map: Record<string, number>): void {
-  if (typeof window === 'undefined' || !window.localStorage) return;
+  if (typeof window === 'undefined') return;
   try {
+    if (!window.localStorage) return;
     window.localStorage.setItem(USER_OFFSET_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // ignore quota/private-mode storage failures
