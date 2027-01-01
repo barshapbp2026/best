@@ -2512,6 +2512,14 @@ export async function triggerDailyBackupViaServer(): Promise<{
 // ---------------------------------------------------------------------------
 
 const SABDAKOSH_STATIC_SIG_KEY = 'sabdakosh_static_sig_v2';
+const SABDAKOSH_HEADER_SIG_KEY = 'sabdakosh_static_hdr_v1';
+
+function buildStaticHeaderSig(res: Response): string {
+  const etag = res.headers.get('etag') || '';
+  const len = res.headers.get('content-length') || '';
+  const mod = res.headers.get('last-modified') || '';
+  return [etag, len, mod].filter(Boolean).join('|');
+}
 
 function mergeSabdakoshWithTursoDelta(
   baseEntries: SabdakoshEntry[],
@@ -2528,21 +2536,24 @@ function mergeSabdakoshWithTursoDelta(
   return hydrateSabdakoshEntries(Array.from(byId.values()));
 }
 
-async function fetchStaticSabdakoshSnapshot(): Promise<SabdakoshEntry[] | null> {
+async function fetchStaticSabdakoshSnapshot(forceNoCache = false): Promise<SabdakoshEntry[] | null> {
   if (typeof window === 'undefined') return null;
   try {
     const staticRes = await fetch('/data/sabdakosh.json', {
       headers: { Accept: 'application/json' },
+      ...(forceNoCache ? { cache: 'no-cache' as RequestCache } : {}),
     });
     if (!staticRes.ok) return null;
     const ct = staticRes.headers.get('content-type') || '';
     if (!ct.includes('application/json') && !ct.includes('text/plain')) return null;
+    const hdrSig = buildStaticHeaderSig(staticRes);
     const json = (await staticRes.json()) as SabdakoshDataset;
     if (Array.isArray(json?.entries) && json.entries.length > 0) {
       const hydrated = hydrateSabdakoshEntries(json.entries);
       const sig = `${json.totalEntries || hydrated.length}:${json.updatedAt || ''}`;
       try {
         localStorage.setItem(SABDAKOSH_STATIC_SIG_KEY, sig);
+        if (hdrSig) localStorage.setItem(SABDAKOSH_HEADER_SIG_KEY, hdrSig);
       } catch {
         // ignore storage quota
       }
@@ -2582,6 +2593,17 @@ async function fetchPaginatedSabdakoshFromServer(options: {
   const latestUpdatedAt = String(metaResp.data?.latestUpdatedAt || '');
   const metaSource: 'turso' | 'github' =
     metaResp.data?.source === 'github' ? 'github' : 'turso';
+  const tursoConfigured = metaResp.ok && metaResp.data?.tursoConfigured !== false;
+
+  // When we already have static GitHub data and Turso is down/unconfigured, skip redundant pagination
+  if (options.tursoOnly && (!tursoConfigured || metaSource === 'github')) {
+    return {
+      entries: [],
+      source: 'github',
+      totalEntries: 0,
+      latestUpdatedAt,
+    };
+  }
 
   const collected: SabdakoshEntry[] = [];
   let sourcePdfName: string | undefined;
@@ -2695,9 +2717,30 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
   }
 
   // On normal page loads, serve IDB/static JSON ONLY (no repeated Turso or Firestore polling)
+  // Do one 0-byte HEAD check against static /data/sabdakosh.json so newly pushed GitHub updates auto-refresh
   if (!options?.forceRefresh) {
     if (cachedIdb?.records && cachedIdb.records.length > 0) {
       const hydratedCached = hydrateSabdakoshEntries(cachedIdb.records);
+      if (typeof window !== 'undefined' && !options?.cacheOnly) {
+        let prevHdrSig = '';
+        try {
+          prevHdrSig = localStorage.getItem(SABDAKOSH_HEADER_SIG_KEY) || '';
+        } catch {
+          prevHdrSig = '';
+        }
+        void fetch('/data/sabdakosh.json', { method: 'HEAD', cache: 'no-cache' })
+          .then(async headRes => {
+            if (!headRes.ok) return;
+            const nextHdrSig = buildStaticHeaderSig(headRes);
+            if (nextHdrSig && nextHdrSig !== prevHdrSig) {
+              const fresh = await fetchStaticSabdakoshSnapshot(true);
+              if (fresh && fresh.length > 0) {
+                options?.onBackgroundUpdate?.(fresh);
+              }
+            }
+          })
+          .catch(() => null);
+      }
       return {
         entries: hydratedCached,
         source: 'github',
@@ -2720,8 +2763,8 @@ export async function fetchSabdakoshFromTursoOrStatic(options?: {
     };
   }
 
-  // Manual/Admin refresh (forceRefresh: true): fetch from static + Turso delta
-  const staticData = await fetchStaticSabdakoshSnapshot();
+  // Manual/Admin refresh (forceRefresh: true): fetch fresh static JSON + optional Turso delta
+  const staticData = await fetchStaticSabdakoshSnapshot(true);
   try {
     const fetched = await fetchPaginatedSabdakoshFromServer({
       tursoOnly: Boolean(staticData && staticData.length > 0),
